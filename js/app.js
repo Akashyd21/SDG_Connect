@@ -79,6 +79,7 @@ class AppController {
   constructor() {
     this.currentCaptcha = { student: "", faculty: "", forgot: "" };
     this.aiAssignmentInFlight = new Set();
+    this.lastRenderedRoute = null;
   }
 
   init() {
@@ -479,7 +480,10 @@ class AppController {
       this.renderFacultyDashboard(state);
     }
 
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    if (this.lastRenderedRoute !== route) {
+      window.scrollTo({ top: 0, behavior: "auto" });
+      this.lastRenderedRoute = route;
+    }
   }
 
   updateNavbarUserBadge(state) {
@@ -614,17 +618,19 @@ class AppController {
     const container = document.getElementById("student-subpage-container");
     if (!container) return;
 
+    if (window.appState.isRemoteAuthEnabled() && this.studentSubmissionsLoadedFor !== student.id) {
+      this.loadStudentSubmissions(student);
+    }
+
     // Load the student's current activities before relying on activity detail
     // fields returned by the backend. The first render remains immediate, and
     // the page is refreshed once the remote records are available.
     if (subPage === "activities" && window.appState.isRemoteAuthEnabled()) {
-      this.loadStudentActivities(student).then(() => {
-        if (window.appState.state.userRole === "student" &&
-            window.appState.state.currentUser?.id === student.id &&
-            window.appState.state.studentSubPage === "activities") {
-          this.renderStudentActivitiesPage(container, student, window.appState.state);
-        }
-      });
+      this.loadStudentActivities(student);
+    }
+
+    if (subPage === "leaderboard" && window.appState.isRemoteAuthEnabled()) {
+      this.loadStudentLeaderboard();
     }
 
     switch (subPage) {
@@ -653,23 +659,27 @@ class AppController {
 
   // Page 1: My Progress
   renderStudentProgressPage(container, student, state) {
-    const completedSubs = state.submissions.filter(s => s.studentId === student.id && s.submissionStatus === "approved");
+    const studentSubmissions = (state.submissions || []).filter(s => s.studentId === student.id);
+    const submissionByTask = new Map(studentSubmissions.map(submission => [submission.taskId, submission]));
+    const completedSubs = studentSubmissions.filter(s => s.submissionStatus === "approved");
     
     const ongoingTasks = state.studentOngoingTasks.filter(og =>
       og.assignedBy === "ai_agent" && og.status !== "completed"
     ).map(og => {
       const task = state.activities.find(a => a.id === og.taskId);
       return { ...og, task };
-    }).filter(og => og.task);
-    const assignedAiActivity = state.activities.find(task =>
-      task.aiAssigned && task.assignedToStudentId === student.id && task.status === "Active"
+    }).filter(og => {
+      if (!og.task || og.task.approvalPending || og.task.approval_status === "pending") return false;
+      const submission = submissionByTask.get(og.task.id);
+      return !submission || submission.submissionStatus === "needs_changes" || submission.submissionStatus === "rejected";
+    });
+    const pendingAiActivity = state.activities.find(task =>
+      task.aiAssigned && task.assignedToStudentId === student.id &&
+      (task.approvalPending || task.approval_status === "pending")
     );
-    const displayTasks = ongoingTasks.length
-      ? ongoingTasks.slice(0, 1)
-      : (assignedAiActivity ? [{ task: assignedAiActivity, pendingEnrollment: true, progressPct: 0 }] : []);
+    const displayTasks = ongoingTasks.slice(0, 1);
 
     const aiRecs = window.sdgAiEngine.getRecommendedTasks(student, 3);
-    const enrolledTaskIds = new Set(state.studentOngoingTasks.map(task => task.taskId));
 
     container.innerHTML = `
       <div class="student-progress-wrapper animate-fade-in">
@@ -793,13 +803,22 @@ class AppController {
 
               ${displayTasks.length === 0 ? `
                 <div class="text-center py-4 text-muted">
-                  <p class="mb-2">No active tasks right now.</p>
-                  <button class="btn btn-sm btn-primary" id="btn-browse-activities">Browse Tasks Catalog</button>
+                  ${pendingAiActivity ? `
+                    <p class="mb-2"><i class="fa-solid fa-clock text-warning me-1"></i> Your AI activity is waiting for faculty approval.</p>
+                    <small class="d-block mb-3">You cannot enroll or start it until approval is complete.</small>
+                  ` : `
+                    <p class="mb-2">No active tasks right now.</p>
+                    <button class="btn btn-sm btn-primary" id="btn-browse-activities">Browse Tasks Catalog</button>
+                  `}
                 </div>
               ` : `
                 <div class="d-flex flex-column gap-3">
                   ${displayTasks.map(item => {
                     const isDl = item.task.taskType === "technical_dl_project";
+                    const submission = submissionByTask.get(item.task.id);
+                    const isSubmitted = submission?.submissionStatus === "submitted";
+                    const isApproved = submission?.submissionStatus === "approved";
+                    const needsChanges = ["needs_changes", "rejected"].includes(submission?.submissionStatus);
                     return `
                       <div class="ongoing-task-card p-4 rounded-4 bg-light border">
                         <div class="d-flex justify-content-between align-items-start mb-2">
@@ -815,20 +834,19 @@ class AppController {
                         <p class="text-muted small mb-3">${item.task.description}</p>
 
                         <div class="p-3 rounded-3 bg-white border mb-3">
-                          <div class="small text-muted"><i class="fa-solid fa-circle-info text-primary me-1"></i> Complete the assigned project and submit the required project information from Activities.</div>
+                          ${isApproved ? `<div class="small text-success fw-semibold"><i class="fa-solid fa-circle-check me-1"></i> Faculty approved this submission.</div>` : isSubmitted ? `<div class="small text-info fw-semibold"><i class="fa-solid fa-hourglass-half me-1"></i> Submitted and waiting for faculty review.</div>` : needsChanges ? `<div class="small text-warning fw-semibold"><i class="fa-solid fa-message me-1"></i> Faculty requested changes: ${submission.facultyFeedback || "Please review the feedback in Activities."}</div>` : `<div class="small text-muted"><i class="fa-solid fa-circle-info text-primary me-1"></i> Complete the assigned project and submit the required project information from Activities.</div>`}
                         </div>
 
                         <div class="d-flex justify-content-between align-items-center pt-2 border-top">
                           <small class="text-muted">Deadline: <strong>${item.task.deadline}</strong></small>
-                          ${item.pendingEnrollment ? `
-                            <button class="btn btn-sm btn-outline-primary px-3 btn-enroll-ai-task" data-task-id="${item.task.id}">
-                              <i class="fa-solid fa-right-to-bracket me-1"></i> Enroll to Start
-                            </button>
+                          ${isApproved ? `
+                            <span class="badge bg-success-soft text-success px-3 py-2"><i class="fa-solid fa-check me-1"></i> Approved</span>
+                          ` : isSubmitted ? `
+                            <span class="badge bg-info-subtle text-info-emphasis px-3 py-2"><i class="fa-solid fa-clock me-1"></i> Awaiting review</span>
+                          ` : needsChanges ? `
+                            <span class="badge bg-warning-subtle text-warning-emphasis px-3 py-2"><i class="fa-solid fa-message me-1"></i> Changes requested — open Activities</span>
                           ` : `
-                            <button class="btn btn-sm btn-success px-3 btn-submit-proof" data-task-id="${item.task.id}">
-                              <i class="fa-solid ${isDl ? 'fa-code-branch' : 'fa-camera'} me-1"></i>
-                              ${isDl ? 'Submit Coding Work' : 'Submit Field Work'}
-                            </button>
+                            <span class="badge bg-secondary-subtle text-secondary-emphasis px-3 py-2"><i class="fa-solid fa-list-check me-1"></i> Active — open Activities to submit</span>
                           `}
                         </div>
                       </div>
@@ -891,24 +909,6 @@ class AppController {
         const taskId = btn.getAttribute("data-task-id");
         window.appState.assignTaskToStudent(taskId);
         this.renderStudentProgressPage(container, student, window.appState.state);
-      });
-    });
-
-    container.querySelectorAll(".btn-enroll-ai-task").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const taskId = btn.getAttribute("data-task-id");
-        if (!window.appState.assignTaskToStudent(taskId, student.id, "ai_agent")) {
-          alert("Complete your current active task before enrolling in another task.");
-          return;
-        }
-        this.renderStudentProgressPage(container, student, window.appState.state);
-      });
-    });
-
-    container.querySelectorAll(".btn-submit-proof").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const taskId = btn.getAttribute("data-task-id");
-        this.openSubmissionModal(taskId);
       });
     });
 
@@ -993,8 +993,6 @@ class AppController {
 
           <div class="d-flex gap-2 flex-wrap" id="sdg-category-filters">
             <button class="btn btn-sm btn-primary filter-category-btn active" data-cat="all">All (17)</button>
-            <button class="btn btn-sm btn-outline-secondary filter-category-btn" data-cat="Biosphere">Biosphere</button>
-            <button class="btn btn-sm btn-outline-secondary filter-category-btn" data-cat="Society">Society</button>
             <button class="btn btn-sm btn-outline-secondary filter-category-btn" data-cat="Economy">Economy</button>
             <button class="btn btn-sm btn-outline-secondary filter-category-btn" data-cat="Governance">Governance</button>
           </div>
@@ -1115,7 +1113,14 @@ class AppController {
     const pendingAiTask = (window.appState.state.activities || []).find(task =>
       task.aiAssigned && task.assignedToStudentId === student.id && task.status === "Active"
     );
-    if (activeAiTask || pendingAiTask) {
+    const completedActiveTask = Boolean(
+      (activeAiTask || pendingAiTask) &&
+      (window.appState.state.submissions || []).some(sub =>
+        sub.taskId === (activeAiTask?.taskId || pendingAiTask?.id) &&
+        ["submitted", "approved"].includes(sub.submissionStatus)
+      )
+    );
+    if ((activeAiTask || pendingAiTask) && !completedActiveTask) {
       const activeTask = window.appState.state.activities.find(task =>
         task.id === (activeAiTask?.taskId || pendingAiTask?.id)
       );
@@ -1148,6 +1153,17 @@ class AppController {
     }
     newTask.aiAssigned = true;
     newTask.assignedToStudentId = student.id;
+    if (completedActiveTask) {
+      const previousTaskId = activeAiTask?.taskId || pendingAiTask?.id;
+      const previousTask = window.appState.state.activities.find(task => task.id === previousTaskId);
+      if (previousTask) {
+        previousTask.status = "Completed";
+        previousTask.aiAssigned = false;
+        previousTask.assignedToStudentId = null;
+      }
+      const previousOngoing = window.appState.state.studentOngoingTasks.find(task => task.taskId === previousTaskId);
+      if (previousOngoing) previousOngoing.status = "completed";
+    }
     window.appState.state.activities.unshift(newTask);
     window.appState.save();
     if (newTask.approvalPending) {
@@ -1168,17 +1184,22 @@ class AppController {
   // Page 5: Activities Catalog & Proof Submission
   renderStudentActivitiesPage(container, student, state) {
     const activities = state.activities || [];
+    const submissionByTask = new Map((state.submissions || [])
+      .filter(item => item.studentId === student.id)
+      .map(item => [item.taskId, item]));
     const enrolledAiTask = (state.studentOngoingTasks || []).find(item =>
-      item.studentId === student.id && item.assignedBy === "ai_agent" && item.status !== "completed"
+      item.studentId === student.id && item.assignedBy === "ai_agent" && item.status !== "completed" &&
+      submissionByTask.get(item.taskId)?.submissionStatus !== "approved"
     );
     const assignedAiTask = activities.find(task =>
-      task.aiAssigned && task.assignedToStudentId === student.id && (task.status === "Active" || task.approvalRejected)
+      task.aiAssigned && task.assignedToStudentId === student.id &&
+      (task.status === "Active" || task.approvalRejected) &&
+      submissionByTask.get(task.id)?.submissionStatus !== "approved"
     );
     const visibleActivities = (assignedAiTask || (enrolledAiTask && activities.find(task => task.id === enrolledAiTask.taskId)))
       ? [assignedAiTask || activities.find(task => task.id === enrolledAiTask.taskId)]
       : [];
     const enrolledTaskIds = new Set((state.studentOngoingTasks || []).map(task => task.taskId));
-
     container.innerHTML = `
       <div class="student-activities-wrapper animate-fade-in">
         <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-3">
@@ -1214,6 +1235,10 @@ class AppController {
               const isDl = task.taskType === "technical_dl_project";
               const isPendingApproval = Boolean(task.approvalPending);
               const isRejected = Boolean(task.approvalRejected);
+              const submission = submissionByTask.get(task.id);
+              const isSubmitted = submission?.submissionStatus === "submitted";
+              const isApproved = submission?.submissionStatus === "approved";
+              const needsChanges = ["needs_changes", "rejected"].includes(submission?.submissionStatus);
               return `
                 <div class="col-md-6 col-lg-4 task-card-item">
                   <div class="card-glass task-item-card h-100 p-4 d-flex flex-column justify-content-between position-relative">
@@ -1234,6 +1259,7 @@ class AppController {
                       </div>
                       ${isPendingApproval ? '<div class="small text-warning fw-semibold mb-2"><i class="fa-solid fa-clock me-1"></i>Awaiting faculty approval</div>' : ''}
                       ${isRejected ? `<div class="alert alert-danger py-2 px-3 small mb-2"><strong>Faculty feedback:</strong> ${task.reviewerNote || "Please review and update this activity before requesting approval again."}</div>` : ''}
+                      ${needsChanges ? `<div class="alert alert-warning py-2 px-3 small mb-2"><strong>Faculty feedback:</strong> ${submission.facultyFeedback || "Please update your submission and try again."}</div>` : ''}
                       <p class="text-muted small mb-3">${task.description}</p>
 
                       <div class="task-metadata mb-3">
@@ -1254,13 +1280,17 @@ class AppController {
                         <button class="btn btn-sm btn-outline-warning w-100" disabled>
                           <i class="fa-solid fa-clock me-1"></i> Awaiting Faculty Approval
                         </button>
+                      ` : isApproved ? `
+                        <div class="alert alert-success py-2 px-3 small mb-0 w-100"><i class="fa-solid fa-circle-check me-1"></i> Submission approved by faculty.</div>
+                      ` : isSubmitted ? `
+                        <div class="alert alert-info py-2 px-3 small mb-0 w-100"><i class="fa-solid fa-hourglass-half me-1"></i> Submitted and waiting for faculty review.</div>
                       ` : isRejected ? `
                         <button class="btn btn-sm btn-outline-danger w-100" disabled>
                           <i class="fa-solid fa-message me-1"></i> Review Faculty Feedback
                         </button>
-                      ` : enrolledTaskIds.has(task.id) ? `
+                      ` : (enrolledTaskIds.has(task.id) || needsChanges) ? `
                         <div class="d-flex gap-2 w-100">
-                          <button class="btn btn-sm btn-success flex-grow-1 btn-submit-single" data-task-id="${task.id}">Submit Project</button>
+                          <button class="btn btn-sm btn-success flex-grow-1 btn-submit-single" data-task-id="${task.id}">${needsChanges ? "Resubmit Work" : "Submit Project"}</button>
                         </div>
                       ` : `
                         <div class="d-flex gap-2 w-100">
@@ -1368,20 +1398,7 @@ class AppController {
   }
 
   renderStudentLeaderboardPage(container, student, state) {
-    container.innerHTML = `
-      <div class="leaderboard-page-wrapper animate-fade-in">
-        <div class="card-glass p-5 text-center">
-          <div class="badge-glow-circle mx-auto mb-3" style="background: rgba(2, 132, 199, 0.12); width: 72px; height: 72px; border-radius: 50%; display: grid; place-items: center;">
-            <i class="fa-solid fa-ranking-star text-primary fs-2"></i>
-          </div>
-          <h3 class="fw-bold mb-2">Leaderboard unavailable</h3>
-          <p class="text-muted mb-0">Leaderboard data will appear here only when it is loaded from the current Supabase records.</p>
-        </div>
-      </div>
-    `;
-    return;
-
-    const studentsSorted = [...state.students].sort((a, b) => (b.points || 0) - (a.points || 0));
+    const studentsSorted = [...(state.leaderboard || [])].sort((a, b) => (b.points || 0) - (a.points || 0));
     const top3 = studentsSorted.slice(0, 3);
 
     container.innerHTML = `
@@ -1476,6 +1493,31 @@ class AppController {
     `;
   }
 
+  async loadStudentLeaderboard() {
+    const apiBaseUrl = window.SDG_API_BASE_URL || window.SDG_SUPABASE_CONFIG?.apiBaseUrl;
+    if (!apiBaseUrl || this.studentLeaderboardLoaded) return;
+    this.studentLeaderboardLoaded = true;
+    try {
+      const response = await window.sdgApiFetch(`${apiBaseUrl}/leaderboard?refresh=${Date.now()}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`Leaderboard request failed (${response.status})`);
+      const rows = await response.json();
+      window.appState.state.leaderboard = (rows || []).map(row => ({
+        id: row.id,
+        name: row.name || "Student",
+        usn: row.usn || "",
+        department: row.department || "",
+        points: Number(row.points || 0),
+        tasksCompletedCount: Number(row.tasks_completed_count || 0),
+        avatar: row.avatar || "",
+        badges: row.badges || []
+      }));
+      window.appState.save();
+    } catch (error) {
+      this.studentLeaderboardLoaded = false;
+      console.error("Could not load leaderboard", error);
+    }
+  }
+
   // ----------------------------------------------------
   // FACULTY DASHBOARD RENDERER (With Technical DL Code Review)
   // ----------------------------------------------------
@@ -1487,7 +1529,7 @@ class AppController {
     this.pendingActivitiesLoadedFor = faculty.id;
 
     try {
-      const response = await fetch(`${apiBaseUrl}/admin/activities/pending?refresh=${Date.now()}`, { cache: "no-store" });
+      const response = await window.sdgApiFetch(`${apiBaseUrl}/admin/activities/pending?refresh=${Date.now()}`, { cache: "no-store" });
       if (!response.ok) throw new Error(`Pending activity request failed (${response.status})`);
       const rows = await response.json();
       const remoteActivities = rows
@@ -1503,7 +1545,13 @@ class AppController {
         status: row.approval_status === "rejected" ? "Rejected" : "Active",
         difficulty: row.difficulty || "intermediate",
         hours: row.hours,
-        taskType: row.submission_type === "coding" ? "technical_dl_project" : "field_activity",
+        taskType: row.submission_type === "coding"
+          ? "technical_dl_project"
+          : row.submission_type === "media"
+            ? "media_activity"
+            : "field_activity",
+        stage: row.stage || "single",
+        prerequisiteActivityId: row.prerequisite_activity_id || null,
         aiAssigned: true,
         approvalPending: row.approval_status === "pending",
         approvalRejected: row.approval_status === "rejected",
@@ -1534,6 +1582,7 @@ class AppController {
         ...existing.filter(item => !remoteIds.has(item.id))
       ];
       window.appState.save();
+      if (window.appState.state.currentRoute === "faculty-dashboard") this.renderFacultyDashboard(window.appState.state);
     } catch (error) {
       this.pendingActivitiesLoadedFor = null;
       console.error("Could not load AI approval queue", error);
@@ -1546,7 +1595,7 @@ class AppController {
     if (!faculty || !apiBaseUrl || this.facultyRosterLoadedFor === faculty.id) return;
     this.facultyRosterLoadedFor = faculty.id;
     try {
-      const response = await fetch(`${apiBaseUrl}/admin/students?department=${encodeURIComponent(faculty.department)}&refresh=${Date.now()}`, { cache: "no-store" });
+      const response = await window.sdgApiFetch(`${apiBaseUrl}/admin/students?department=${encodeURIComponent(faculty.department)}&refresh=${Date.now()}`, { cache: "no-store" });
       if (!response.ok) throw new Error(`Student roster request failed (${response.status})`);
       const rows = await response.json();
       const department = String(faculty.department || "").trim().toLowerCase();
@@ -1554,6 +1603,7 @@ class AppController {
         .filter(row => String(row.department || "").trim().toLowerCase() === department)
         .map(row => window.appState.profileToFrontend(row));
       window.appState.save();
+      if (window.appState.state.currentRoute === "faculty-dashboard") this.renderFacultyDashboard(window.appState.state);
     } catch (error) {
       this.facultyRosterLoadedFor = null;
       console.error("Could not load faculty department roster", error);
@@ -1565,7 +1615,7 @@ class AppController {
     if (!student?.id || !apiBaseUrl || this.studentActivitiesLoadedFor === student.id) return;
     this.studentActivitiesLoadedFor = student.id;
     try {
-      const response = await fetch(`${apiBaseUrl}/activities/student/${encodeURIComponent(student.id)}?refresh=${Date.now()}`, { cache: "no-store" });
+      const response = await window.sdgApiFetch(`${apiBaseUrl}/activities/student/${encodeURIComponent(student.id)}?refresh=${Date.now()}`, { cache: "no-store" });
       if (!response.ok) throw new Error(`Student activities request failed (${response.status})`);
       const rows = await response.json();
       const remoteActivities = rows.map(row => ({
@@ -1608,9 +1658,89 @@ class AppController {
     }
   }
 
+  async loadStudentSubmissions(student) {
+    const apiBaseUrl = window.SDG_API_BASE_URL || window.SDG_SUPABASE_CONFIG?.apiBaseUrl;
+    if (!student?.id || !apiBaseUrl || this.studentSubmissionsLoadedFor === student.id) return;
+    this.studentSubmissionsLoadedFor = student.id;
+    try {
+      const response = await window.sdgApiFetch(`${apiBaseUrl}/submissions/student/${encodeURIComponent(student.id)}?refresh=${Date.now()}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`Student submissions request failed (${response.status})`);
+      const rows = await response.json();
+      window.appState.state.submissions = (rows || []).map(row => ({
+        id: row.id,
+        taskId: row.activity_id,
+        taskTitle: row.task_title,
+        studentId: row.student_id,
+        taskType: row.task_type === "coding" ? "technical_dl_project" : (row.task_type === "media" ? "media_activity" : "field_activity"),
+        submittedAt: row.submitted_at,
+        submissionStatus: row.submission_status || "submitted",
+        pointsAwarded: row.points_awarded || 0,
+        facultyFeedback: row.faculty_feedback || "",
+        githubRepoUrl: row.github_repo_url || null,
+        verification: row.automated_checks || row.verification || {},
+        impactSummary: row.impact_summary || row.project_summary || ""
+      }));
+      window.appState.save();
+    } catch (error) {
+      console.error("Could not load student submissions", error);
+    }
+  }
+
+  async loadFacultySubmissions(faculty) {
+    const apiBaseUrl = window.SDG_SUPABASE_CONFIG?.apiBaseUrl;
+    if (!faculty?.id || !apiBaseUrl || this.facultySubmissionsLoaded) return;
+    this.facultySubmissionsLoaded = true;
+    try {
+      const response = await window.sdgApiFetch(`${apiBaseUrl}/admin/submissions/pending?refresh=${Date.now()}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`Faculty submissions request failed (${response.status})`);
+      const rows = await response.json();
+      window.appState.state.submissions = await Promise.all((rows || []).map(async row => {
+        const signed = {};
+        for (const [field, path] of [["imageUrl", row.image_url], ["videoUrl", row.video_file_url], ["sourceFileUrl", row.source_file_url]]) {
+          if (path && window.sdgSupabase) {
+            const result = await window.sdgSupabase.storage.from("submission-evidence").createSignedUrl(path, 3600);
+            if (!result.error) signed[field] = result.data?.signedUrl || null;
+          }
+        }
+        return {
+        id: row.id,
+        taskId: row.activity_id,
+        taskTitle: row.task_title || row.activities?.title || "Student submission",
+        studentId: row.student_id,
+        studentName: row.profiles?.name || "Student",
+        usn: row.profiles?.usn || "",
+        sdgGoalId: row.activities?.sdgs?.[0] || 12,
+        taskType: row.task_type === "coding" ? "technical_dl_project" : (row.task_type === "media" ? "media_activity" : "field_activity"),
+        submittedAt: row.submitted_at,
+        impactSummary: row.impact_summary || row.project_summary || "",
+        githubRepoUrl: row.github_repo_url || null,
+        colabNotebookUrl: row.colab_notebook_url || row.notebook_url || null,
+        videoFileName: row.source_file_name || null,
+        sourceFileName: row.source_file_name || null,
+        submissionStatus: row.submission_status || "submitted",
+        verification: row.automated_checks || row.verification || {},
+        imageUrl: signed.imageUrl || null,
+        videoUrl: signed.videoUrl || null,
+        sourceFileUrl: signed.sourceFileUrl || null
+        };
+      }));
+      window.appState.save();
+      this.renderFacultyDashboard(window.appState.state);
+    } catch (error) {
+      this.facultySubmissionsLoaded = false;
+      console.error("Could not load faculty submissions", error);
+    }
+  }
+
   renderFacultyDashboard(state) {
     const faculty = state.currentUser || state.faculty[0];
     if (!faculty) return;
+
+    if (window.appState.isRemoteAuthEnabled()) {
+      this.loadFacultyPendingActivities();
+      this.loadFacultyRoster();
+      this.loadFacultySubmissions(faculty);
+    }
 
     const subPage = state.facultySubPage || "student-progress";
 
@@ -1625,11 +1755,183 @@ class AppController {
     const container = document.getElementById("faculty-subpage-container");
     if (!container) return;
 
-    if (subPage === "student-progress") {
-      this.renderFacultyProgressPage(container, faculty, state);
+    if (subPage === "overview") {
+      this.renderFacultyOverviewPage(container, faculty, state);
+    } else if (subPage === "students") {
+      this.renderFacultyStudentsPage(container, faculty, state);
+    } else if (subPage === "submissions") {
+      this.renderFacultySubmissionsPage(container, faculty, state);
+    } else if (subPage === "student-progress" || subPage === "activity-creation") {
+      state.facultySubPage = "overview";
+      this.renderFacultyOverviewPage(container, faculty, state);
     } else {
-      this.renderFacultyActivityCreationPage(container, faculty, state);
+      state.facultySubPage = "overview";
+      this.renderFacultyOverviewPage(container, faculty, state);
     }
+  }
+
+  renderFacultyOverviewPage(container, faculty, state) {
+    const students = (state.students || []).filter(student =>
+      String(student.department || "").toLowerCase() === String(faculty.department || "").toLowerCase()
+    );
+    const pendingActivities = (state.activities || []).filter(task => task.approvalPending);
+    const pendingSubmissions = (state.submissions || []).filter(item => ["submitted", "needs_changes"].includes(item.submissionStatus));
+    const inProgress = students.filter(student => student.workflowStatus === "in_progress").length;
+    const completed = students.filter(student => student.workflowStatus === "completed").length;
+    const total = students.length || 1;
+
+    container.innerHTML = `
+      <div class="faculty-overview-wrapper animate-fade-in">
+        <div class="card-glass p-4 mb-4">
+          <div class="d-flex justify-content-between align-items-start flex-wrap gap-3">
+            <div>
+              <span class="badge bg-info-soft text-info mb-2">Faculty Dashboard</span>
+              <h2 class="fw-bold mb-1">${faculty.name}</h2>
+              <p class="text-muted mb-0">${faculty.designation || "Faculty"} · ${faculty.department}</p>
+            </div>
+            <div class="text-end"><small class="text-muted d-block">Department group</small><strong>${faculty.department}</strong></div>
+          </div>
+        </div>
+        <div class="row g-3 mb-4">
+          ${[["Total Students", students.length, "text-primary", "fa-users"], ["In Progress", inProgress, "text-warning", "fa-spinner"], ["Completed", completed, "text-success", "fa-trophy"], ["Pending Reviews", pendingActivities.length + pendingSubmissions.length, "text-danger", "fa-clock"]].map(([label, count, color, icon]) => `
+            <div class="col-6 col-xl-3"><div class="card-glass p-4 h-100"><div class="d-flex justify-content-between"><div><small class="text-muted d-block">${label}</small><strong class="fs-2 ${color}">${count}</strong></div><i class="fa-solid ${icon} ${color} fs-3"></i></div></div></div>
+          `).join("")}
+        </div>
+        <div class="row g-4">
+          <div class="col-lg-7"><div class="card-glass p-4 h-100">
+            <h5 class="fw-bold mb-3">${faculty.department} student distribution</h5>
+            <div class="mb-3"><div class="d-flex justify-content-between small mb-1"><span>In progress</span><strong>${inProgress}</strong></div><div class="progress" style="height:10px"><div class="progress-bar bg-warning" style="width:${Math.round(inProgress / total * 100)}%"></div></div></div>
+            <div class="mb-3"><div class="d-flex justify-content-between small mb-1"><span>Completed</span><strong>${completed}</strong></div><div class="progress" style="height:10px"><div class="progress-bar bg-success" style="width:${Math.round(completed / total * 100)}%"></div></div></div>
+            <p class="text-muted small mb-0">Use Students & Activities to inspect profiles and approve AI-generated activities.</p>
+          </div></div>
+          <div class="col-lg-5"><div class="card-glass p-4 h-100">
+            <h5 class="fw-bold mb-3">Review queue</h5>
+            <div class="d-flex justify-content-between border-bottom py-2"><span>AI activities</span><strong>${pendingActivities.length}</strong></div>
+            <div class="d-flex justify-content-between border-bottom py-2"><span>Student submissions</span><strong>${pendingSubmissions.length}</strong></div>
+            <button class="btn btn-primary w-100 mt-3" data-faculty-tab="students">Open student list</button>
+            <button class="btn btn-outline-primary w-100 mt-2" data-faculty-tab="submissions">Open submissions</button>
+          </div></div>
+        </div>
+      </div>`;
+    container.querySelectorAll("[data-faculty-tab]").forEach(button => button.addEventListener("click", () => window.appState.setFacultySubPage(button.dataset.facultyTab)));
+  }
+
+  renderFacultyStudentsPage(container, faculty, state) {
+    const students = (state.students || []).filter(student =>
+      String(student.department || "").toLowerCase() === String(faculty.department || "").toLowerCase()
+    ).sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")) || String(a.year || a.academicYear || "").localeCompare(String(b.year || b.academicYear || "")));
+    const pendingActivities = (state.activities || []).filter(task => task.approvalPending);
+    container.innerHTML = `
+      <div class="faculty-students-wrapper animate-fade-in">
+        <div class="d-flex justify-content-between align-items-center mb-4"><div><h3 class="fw-bold mb-1">Students & Assigned Activities</h3><p class="text-muted mb-0">${students.length} students in ${faculty.department}, ordered alphabetically.</p></div><span class="badge bg-warning-soft text-dark">${pendingActivities.length} activity approvals</span></div>
+        <div class="card-glass p-0 overflow-hidden"><div class="table-responsive"><table class="table align-middle mb-0"><thead><tr><th>Student</th><th>Year</th><th>Skills</th><th>Interests</th><th>Workflow</th><th>AI activity</th></tr></thead><tbody>
+          ${students.map(student => {
+            const activity = (state.activities || []).find(task => task.assignedToStudentId === student.id || task.requestedBy === student.id);
+            return `<tr><td><strong>${student.name}</strong><small class="d-block text-muted">${student.usn || ""}</small></td><td>${student.year || student.academicYear || "—"}</td><td class="small">${(student.skills || []).join(", ") || "—"}</td><td class="small">${(student.interests || []).join(", ") || "—"}</td><td><span class="badge bg-light text-dark">${student.workflowStatus || "not_started"}</span></td><td>${activity ? `<button class="btn btn-sm ${activity.approvalPending ? "btn-warning" : "btn-outline-primary"} btn-student-activity" data-task-id="${activity.id}">${activity.approvalPending ? "Approve activity" : "View activity"}</button>` : `<span class="text-muted small">No AI activity</span>`}</td></tr>`;
+          }).join("")}
+        </tbody></table></div></div>
+      </div>`;
+    container.querySelectorAll(".btn-student-activity").forEach(button => button.addEventListener("click", () => {
+      const task = state.activities.find(item => item.id === button.dataset.taskId);
+      if (!task) return;
+      this.openActivityDetailModal(task.id);
+    }));
+    container.querySelectorAll(".btn-student-activity").forEach(button => {
+      const task = state.activities.find(item => item.id === button.dataset.taskId);
+      if (!task?.approvalPending) return;
+      const wrapper = document.createElement("div");
+      wrapper.className = "d-flex flex-wrap gap-1 mt-2";
+      const view = document.createElement("button");
+      view.type = "button";
+      view.className = "btn btn-sm btn-outline-primary";
+      view.textContent = "View information";
+      const approve = document.createElement("button");
+      approve.type = "button";
+      approve.className = "btn btn-sm btn-success";
+      approve.textContent = "Approve";
+      const reject = document.createElement("button");
+      reject.type = "button";
+      reject.className = "btn btn-sm btn-outline-danger";
+      reject.textContent = "Reject";
+      view.addEventListener("click", () => this.openActivityDetailModal(task.id));
+      approve.addEventListener("click", () => this.reviewAiActivityFromFaculty(task.id, true));
+      reject.addEventListener("click", () => this.reviewAiActivityFromFaculty(task.id, false));
+      wrapper.append(view, approve, reject);
+      button.replaceWith(wrapper);
+    });
+  }
+
+  async reviewAiActivityFromFaculty(activityId, approved) {
+    const task = window.appState.state.activities.find(item => item.id === activityId);
+    if (!task) return;
+    const decision = await this.requestFacultyActivityDecision(task);
+    if (!decision) return;
+    approved = decision.approved;
+    const note = decision.note;
+    const response = await window.sdgApiFetch(`${window.SDG_SUPABASE_CONFIG.apiBaseUrl}/admin/activities/${activityId}/approval`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ approved, reviewer_note: note }) });
+    if (!response.ok) throw new Error(`Approval update failed (${response.status})`);
+    if (task) { task.approvalPending = false; task.approval_status = approved ? "approved" : "rejected"; task.status = approved ? "Active" : "Rejected"; task.reviewerNote = note; }
+    window.appState.save();
+    this.renderFacultyDashboard(window.appState.state);
+  }
+
+  requestFacultyActivityDecision(task) {
+    const modalEl = document.getElementById("facultyReviewActivityModal");
+    const bodyEl = document.getElementById("faculty-review-activity-body");
+    const form = document.getElementById("faculty-review-activity-form");
+    const rejectBtn = document.getElementById("btn-faculty-review-reject");
+    if (!modalEl || !bodyEl || !form || !rejectBtn || !window.bootstrap) return Promise.resolve(null);
+    const safe = value => String(value ?? "").replace(/[&<>\"]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[char]));
+    const list = value => Array.isArray(value) && value.length ? value.map(item => `<li>${safe(item)}</li>`).join("") : "<li>Not specified</li>";
+    bodyEl.innerHTML = `
+      <div class="alert alert-info py-2 small"><i class="fa-solid fa-eye me-1"></i> This is the activity information shown to the student.</div>
+      <h5 class="fw-bold mb-2">${safe(task.title)}</h5>
+      <p class="text-muted small mb-3">${safe(task.description)}</p>
+      <div class="row g-2 mb-3">
+        <div class="col-md-4"><div class="p-2 rounded bg-light border small"><strong>Department</strong><br>${safe(task.department || "All Departments")}</div></div>
+        <div class="col-md-4"><div class="p-2 rounded bg-light border small"><strong>SDGs</strong><br>${safe((task.sdgs || [task.goalId || 12]).join(", "))}</div></div>
+        <div class="col-md-4"><div class="p-2 rounded bg-light border small"><strong>Hours</strong><br>${safe(task.hours || "-")}</div></div>
+      </div>
+      <div class="row g-3 small">
+        <div class="col-md-6"><strong>Learning goals</strong><ul class="text-muted mb-0">${list(task.teachingGoals)}</ul></div>
+        <div class="col-md-6"><strong>Requirements</strong><ul class="text-muted mb-0">${list(task.requirements)}</ul></div>
+        <div class="col-md-6"><strong>Deliverables</strong><ul class="text-muted mb-0">${list(task.deliverables)}</ul></div>
+        <div class="col-md-6"><strong>Evaluation criteria</strong><ul class="text-muted mb-0">${list(task.evaluationCriteria)}</ul></div>
+      </div>
+      <label for="faculty-review-note" class="form-label small fw-bold mt-4">Faculty review feedback <span class="text-danger">*</span></label>
+      <textarea id="faculty-review-note" class="form-control" rows="3" maxlength="1000" placeholder="Explain the approval or what the student must change..." required></textarea>
+      <div class="form-text">A review note of at least 10 characters is required.</div>`;
+    const noteField = document.getElementById("faculty-review-note");
+    return new Promise(resolve => {
+      let finished = false;
+      const modal = new window.bootstrap.Modal(modalEl);
+      const finish = (approved) => {
+        if (finished) return;
+        const note = noteField.value.trim();
+        if (note.length < 10) { noteField.classList.add("is-invalid"); noteField.focus(); return; }
+        finished = true;
+        form.removeEventListener("submit", onApprove);
+        rejectBtn.removeEventListener("click", onReject);
+        modalEl.removeEventListener("hidden.bs.modal", onHidden);
+        modal.hide();
+        resolve({ approved, note });
+      };
+      const onApprove = event => { event.preventDefault(); finish(true); };
+      const onReject = event => { event.preventDefault(); finish(false); };
+      const onHidden = () => { if (!finished) { finished = true; resolve(null); } };
+      form.addEventListener("submit", onApprove);
+      rejectBtn.addEventListener("click", onReject);
+      modalEl.addEventListener("hidden.bs.modal", onHidden);
+      modal.show();
+      window.setTimeout(() => noteField.focus(), 250);
+    });
+  }
+
+  renderFacultySubmissionsPage(container, faculty, state) {
+    const submissions = (state.submissions || []).filter(item => item.submissionStatus === "submitted");
+    container.innerHTML = `<div class="faculty-submissions-wrapper animate-fade-in"><div class="mb-4"><h3 class="fw-bold mb-1">Student Submissions</h3><p class="text-muted mb-0">Review complete evidence packages and retain approved submission history.</p></div>${submissions.length ? submissions.map(item => { const pending = ["submitted", "needs_changes"].includes(item.submissionStatus); const alignment = item.verification?.alignment; return `<div class="card-glass p-4 mb-3"><div class="d-flex justify-content-between gap-3 flex-wrap"><div><span class="badge ${pending ? "bg-warning-soft text-dark" : "bg-success"} mb-2">${item.submissionStatus || "submitted"}</span><span class="badge bg-primary ms-2 mb-2">${item.taskType === "technical_dl_project" ? "Coding" : item.taskType === "media_activity" ? "Media" : "Field"}</span><h5 class="fw-bold mb-1">${item.taskTitle}</h5><p class="mb-1"><strong>Student:</strong> ${item.studentName} (${item.usn || ""})</p><p class="text-muted small mb-2">${item.impactSummary || "No summary provided."}</p>${item.githubRepoUrl ? `<a class="btn btn-sm btn-dark me-2" href="${item.githubRepoUrl}" target="_blank">Open GitHub</a>` : ""}${item.videoUrl ? `<a class="btn btn-sm btn-outline-info me-2" href="${item.videoUrl}" target="_blank">Open video</a>` : ""}${item.sourceFileUrl ? `<a class="btn btn-sm btn-outline-secondary" href="${item.sourceFileUrl}" target="_blank">Open source file</a>` : ""}</div><div style="min-width:240px"><div class="small mb-2"><strong>Alignment:</strong> ${alignment?.status || "needs_review"}${alignment?.alignment_score !== undefined ? ` (${Math.round(alignment.alignment_score * 100)}%)` : ""}</div><div class="small text-muted mb-2">${alignment?.missing_requirements?.length ? `Missing: ${alignment.missing_requirements.join("; ")}` : (alignment?.explanation || "Faculty review required.")}</div>${pending ? `<input type="number" class="form-control form-control-sm faculty-marks-input mb-2" data-sub-id="${item.id}" min="0" max="100" value="100"><button class="btn btn-success btn-sm btn-faculty-approve me-2" data-sub-id="${item.id}">Approve</button><button class="btn btn-outline-danger btn-faculty-reject btn-sm" data-sub-id="${item.id}">Request changes</button>` : `<div class="text-success small fw-semibold">Faculty decision recorded · ${item.pointsAwarded || 0} marks</div>`}</div></div></div>`; }).join("") : `<div class="card-glass p-5 text-center text-muted">No student submissions have been recorded.</div>`}</div>`;
+    container.querySelectorAll(".btn-faculty-approve").forEach(button => button.addEventListener("click", async () => { const marks = Number(container.querySelector(`.faculty-marks-input[data-sub-id="${button.dataset.subId}"]`)?.value); if (!Number.isInteger(marks) || marks < 0 || marks > 100) return alert("Enter marks between 0 and 100."); await window.appState.reviewSubmission(button.dataset.subId, "approve", `Approved by ${faculty.name}.`, marks); this.facultySubmissionsLoaded = false; this.renderFacultyDashboard(window.appState.state); }));
+    container.querySelectorAll(".btn-faculty-reject").forEach(button => button.addEventListener("click", async () => { const note = await this.requestFacultyRejectionNote(); if (note === null) return; await window.appState.reviewSubmission(button.dataset.subId, "reject", note); this.facultySubmissionsLoaded = false; this.renderFacultyDashboard(window.appState.state); }));
   }
 
   renderFacultyProgressPage(container, faculty, state) {
@@ -1749,18 +2051,19 @@ class AppController {
             <div class="review-queue-list d-flex flex-column gap-3">
               ${pendingReviews.map(item => {
                 const isDl = item.taskType === "technical_dl_project";
+                const isMedia = item.taskType === "media_activity";
                 return `
                   <div class="review-queue-item p-4 rounded-4 bg-light border">
                     <div class="row g-3">
                       <div class="col-md-4">
                         <div class="p-4 rounded-3 bg-light border text-center text-muted h-100 d-flex flex-column justify-content-center">
                           <i class="fa-solid fa-file-circle-check fs-2 mb-2"></i>
-                          <small>${isDl ? "Coding evidence attached" : "Activity evidence attached"}</small>
+                          <small>${isDl ? "Coding evidence attached" : (isMedia ? "Media evidence attached" : "Activity evidence attached")}</small>
                         </div>
                       </div>
 
                       <div class="col-md-4">
-                        <span class="badge ${isDl ? 'bg-primary text-white' : 'bg-warning-soft text-dark'} mb-2">
+                        <span class="badge ${isDl ? 'bg-primary text-white' : (isMedia ? 'bg-info text-white' : 'bg-warning-soft text-dark')} mb-2">
                         ${isDl ? '💻 Coding Activity Submission' : `SDG ${item.sdgGoalId} Field Activity`}
                         </span>
                         <h6 class="fw-bold mb-1">${item.taskTitle}</h6>
@@ -1783,6 +2086,12 @@ class AppController {
                             ` : ""}
                           </div>
                         ` : ""}
+                        ${isMedia ? `
+                          <div class="d-flex gap-2 flex-wrap mt-2">
+                            ${item.videoUrl ? `<a href="${item.videoUrl}" target="_blank" class="btn btn-sm btn-outline-info">Open final video</a>` : ""}
+                            ${item.sourceFileUrl ? `<a href="${item.sourceFileUrl}" target="_blank" class="btn btn-sm btn-outline-secondary">Open source file</a>` : ""}
+                          </div>
+                        ` : ""}
                       </div>
 
                       <div class="col-md-4 border-start-md">
@@ -1792,6 +2101,7 @@ class AppController {
                           ${item.verification ? `
                             <small class="d-block mt-2"><strong>Automated checks:</strong> ${item.verification.status || "needs_review"}</small>
                             <small class="text-muted d-block">${item.verification.aiExplanation || "Basic evidence checks were completed."}</small>
+                            ${item.verification.workflow ? `<small class="d-block mt-1"><strong>Workflow:</strong> ${item.verification.workflow.conclusion || item.verification.workflow.status || "not run"}</small>` : ""}
                           ` : ""}
                           <small class="text-dark d-block mt-2">Faculty review is required before points are awarded.</small>
                         </div>
@@ -1875,43 +2185,23 @@ class AppController {
     });
 
     container.querySelectorAll(".btn-faculty-reject").forEach(btn => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const id = btn.getAttribute("data-sub-id");
-        const reason = prompt("Enter feedback or request for code refactoring:", "Please adjust hyperparameter learning rate to improve loss curve convergence.");
+        const reason = await this.requestFacultyRejectionNote();
         if (reason !== null) {
-          window.appState.reviewSubmission(id, "reject", reason);
+          await window.appState.reviewSubmission(id, "reject", reason);
           alert("Marked for revision.");
         }
       });
     });
 
     const reviewAiActivity = async (activityId, approved) => {
-      let note = "Approved by faculty.";
-      if (!approved) {
-        note = await this.requestFacultyRejectionNote();
-        if (note === null || !note.trim()) return;
-        note = note.trim();
-      }
       try {
-        const response = await fetch(`${window.SDG_SUPABASE_CONFIG.apiBaseUrl}/admin/activities/${activityId}/approval`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ approved, reviewer_note: note })
-        });
-        if (!response.ok) throw new Error(`Approval update failed (${response.status})`);
-        const task = window.appState.state.activities.find(item => item.id === activityId);
-        if (task) {
-          task.approvalPending = false;
-          task.approvalRejected = !approved;
-          task.approval_status = approved ? "approved" : "rejected";
-          task.status = approved ? "Active" : "Rejected";
-          task.reviewerNote = note;
-        }
-        window.appState.save();
+        await this.reviewAiActivityFromFaculty(activityId, approved);
         this.pendingActivitiesLoadedFor = null;
         await window.sdgNotify(approved ? "The AI activity is now approved." : "The AI activity was rejected.", { kind: approved ? "success" : "warning" });
       } catch (error) {
-        await window.sdgNotify(error.message || "The approval update could not be saved.", { kind: "error" });
+        await window.sdgNotify(error.message || "The activity review could not be saved.", { kind: "error" });
       }
     };
 
@@ -1942,6 +2232,12 @@ class AppController {
 
   // Faculty Page 2: Activity Creation & Management
   renderFacultyActivityCreationPage(container, faculty, state) {
+    // Legacy route retained only for backward compatibility with old browser
+    // state. The faculty product now has Overview, Students & Activities,
+    // and Student Submissions pages; never render the old publishing screen.
+    this.renderFacultyOverviewPage(container, faculty, state);
+    return;
+
     const activities = state.activities || [];
 
     container.innerHTML = `
@@ -2339,15 +2635,20 @@ class AppController {
 
     const codingSection = document.getElementById("coding-submission-fields");
     const fieldSection = document.getElementById("field-activity-submission-fields");
+    const mediaSection = document.getElementById("media-submission-fields");
     const analysisBox = document.getElementById("ai-analysis-output");
 
     const updateSubmissionType = () => {
       const task = window.appState.state.activities.find(item => item.id === taskSelect.value);
       const isCoding = task?.taskType === "technical_dl_project";
+      const isMedia = task?.taskType === "media_activity";
       codingSection?.classList.toggle("d-none", !isCoding);
-      fieldSection?.classList.toggle("d-none", isCoding);
+      mediaSection?.classList.toggle("d-none", !isMedia);
+      fieldSection?.classList.toggle("d-none", isCoding || isMedia);
       document.getElementById("submission-github-url")?.toggleAttribute("required", isCoding);
-      document.getElementById("field-evidence-image-file")?.toggleAttribute("required", !isCoding);
+      document.getElementById("media-final-video-file")?.toggleAttribute("required", isMedia);
+      document.getElementById("media-source-project-file")?.toggleAttribute("required", isMedia);
+      document.getElementById("field-evidence-image-file")?.toggleAttribute("required", !isCoding && !isMedia);
     };
 
     taskSelect.addEventListener("change", updateSubmissionType);
@@ -2374,11 +2675,14 @@ class AppController {
       event.preventDefault();
       const task = window.appState.state.activities.find(item => item.id === taskSelect.value);
       const isCoding = task?.taskType === "technical_dl_project";
+      const isMedia = task?.taskType === "media_activity";
       const githubRepoUrl = document.getElementById("submission-github-url")?.value.trim() || "";
       const liveDemoUrl = document.getElementById("submission-demo-url")?.value.trim() || "";
       const notebookUrl = document.getElementById("submission-notebook-url")?.value.trim() || "";
       const projectSummary = document.getElementById("submission-impact-summary")?.value.trim() || "";
       const fieldImage = document.getElementById("field-evidence-image-file")?.files?.[0] || null;
+      const mediaVideo = document.getElementById("media-final-video-file")?.files?.[0] || null;
+      const mediaSource = document.getElementById("media-source-project-file")?.files?.[0] || null;
       const locationText = document.getElementById("submission-location")?.value.trim() || "";
       const locationParts = locationText.split(",").map(value => Number(value.trim()));
       if (!task || !projectSummary) {
@@ -2389,7 +2693,11 @@ class AppController {
         alert("Add the GitHub repository URL before submitting.");
         return;
       }
-      if (!isCoding && (!fieldImage || locationParts.length !== 2 || locationParts.some(value => !Number.isFinite(value)))) {
+      if (isMedia && (!mediaVideo || !mediaSource)) {
+        alert("Upload both the final video and editable project/source file.");
+        return;
+      }
+      if (!isCoding && !isMedia && (!fieldImage || locationParts.length !== 2 || locationParts.some(value => !Number.isFinite(value)))) {
         alert("Upload a proof photo and capture your GPS location before submitting.");
         return;
       }
@@ -2404,10 +2712,37 @@ class AppController {
       try {
         const verification = isCoding
           ? await window.sdgAiEngine.verifyGitHubRepository(githubRepoUrl)
-          : await window.sdgAiEngine.verifyFieldEvidence(fieldImage, {
+          : isMedia
+            ? await window.sdgAiEngine.verifyMediaEvidence(mediaVideo, mediaSource, projectSummary)
+            : await window.sdgAiEngine.verifyFieldEvidence(fieldImage, {
               latitude: locationParts[0],
               longitude: locationParts[1]
+            }, taskSelect.dataset.fieldChallenge || "");
+        const alignmentEndpoint = window.SDG_SUPABASE_CONFIG?.apiBaseUrl;
+        if (alignmentEndpoint && window.appState.isRemoteAuthEnabled()) {
+          try {
+            const alignmentResponse = await window.sdgApiFetch(`${alignmentEndpoint}/submissions/alignment`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                activity_id: task.id,
+                submission_type: isCoding ? "coding" : (isMedia ? "media" : "field"),
+                summary: projectSummary,
+                github_repo_url: githubRepoUrl || null,
+                video_file_name: mediaVideo?.name || null,
+                source_file_name: mediaSource?.name || null,
+                location: isCoding || isMedia ? null : locationText,
+                field_evidence: Boolean(fieldImage),
+                verification
+              })
             });
+            verification.alignment = alignmentResponse.ok
+              ? await alignmentResponse.json()
+              : { status: "needs_review", explanation: "Alignment service was unavailable; faculty review is required." };
+          } catch {
+            verification.alignment = { status: "needs_review", explanation: "Alignment service was unavailable; faculty review is required." };
+          }
+        }
         const submissionStatus = verification.status === "rejected" ? "needs_changes" : "submitted";
         window.appState.addSubmission({
           taskId: task.id,
@@ -2417,6 +2752,10 @@ class AppController {
           githubRepoUrl,
           colabNotebookUrl: notebookUrl,
           liveDemoUrl,
+          videoFileName: mediaVideo?.name || null,
+          sourceFileName: mediaSource?.name || null,
+          captureChallenge: taskSelect.dataset.fieldChallenge || null,
+          files: { fieldImage, mediaVideo, mediaSource },
           impactSummary: projectSummary,
           location: isCoding ? null : locationText,
           imageUrl: isCoding ? null : fieldImage?.name || null,
@@ -2427,10 +2766,9 @@ class AppController {
           const rejected = verification.status === "rejected";
           analysisBox.innerHTML = `
             <div class="alert ${rejected ? "alert-warning" : "alert-success"} py-2 small mb-0">
-              <strong>${rejected ? "Evidence needs changes" : "Evidence checks completed"}</strong>
-              <div>${verification.aiExplanation}</div>
-              <div class="text-muted mt-1">${verification.metadataIntegrity}</div>
-              <div class="mt-1">Final decision: Faculty review required.</div>
+              <strong>${rejected ? "Submission needs changes" : "Submission received"}</strong>
+              <div>${rejected ? "Please review the submission requirements and try again." : "Your submission was sent to faculty for review."}</div>
+              <div class="mt-1">The faculty dashboard contains the submitted links and verification details.</div>
             </div>`;
         }
         await window.sdgNotify(
@@ -2488,17 +2826,28 @@ class AppController {
 
       const chosenTask = window.appState.state.activities.find(t => t.id === (preselectedTaskId || taskSelect.value));
       const isCoding = chosenTask && chosenTask.taskType === "technical_dl_project";
+      const isMedia = chosenTask && chosenTask.taskType === "media_activity";
       if (codingSection && fieldSection) {
         if (isCoding) {
           codingSection.classList.remove("d-none");
+          fieldSection.classList.add("d-none");
+        } else if (isMedia) {
+          codingSection.classList.add("d-none");
           fieldSection.classList.add("d-none");
         } else {
           codingSection.classList.add("d-none");
           fieldSection.classList.remove("d-none");
         }
       }
+      document.getElementById("media-submission-fields")?.classList.toggle("d-none", !isMedia);
+      const challenge = Math.random().toString(36).slice(2, 8).toUpperCase();
+      const challengeElement = document.getElementById("field-challenge-code");
+      if (challengeElement) challengeElement.textContent = challenge;
+      if (taskSelect) taskSelect.dataset.fieldChallenge = challenge;
       document.getElementById("submission-github-url")?.toggleAttribute("required", Boolean(isCoding));
-      document.getElementById("field-evidence-image-file")?.toggleAttribute("required", !isCoding);
+      document.getElementById("media-final-video-file")?.toggleAttribute("required", Boolean(isMedia));
+      document.getElementById("media-source-project-file")?.toggleAttribute("required", Boolean(isMedia));
+      document.getElementById("field-evidence-image-file")?.toggleAttribute("required", !isCoding && !isMedia);
     }
 
     if (modalEl && window.bootstrap) {
@@ -2633,7 +2982,7 @@ class AppController {
       try {
         let saved = changes;
         if (apiBaseUrl && activity.id) {
-          const response = await fetch(`${apiBaseUrl}/admin/activities/${encodeURIComponent(activity.id)}`, {
+          const response = await window.sdgApiFetch(`${apiBaseUrl}/admin/activities/${encodeURIComponent(activity.id)}`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(changes)

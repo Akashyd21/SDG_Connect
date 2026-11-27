@@ -23,6 +23,14 @@ class LLMActivityGenerator:
                 api_key=settings.ollama_api_key or "ollama",
             )
             self.model = settings.ollama_model
+        elif self.provider == "groq":
+            if not settings.groq_api_key:
+                raise RuntimeError("GROQ_API_KEY is required when LLM_PROVIDER=groq")
+            self.client = OpenAI(
+                base_url="https://api.groq.com/openai/v1",
+                api_key=settings.groq_api_key,
+            )
+            self.model = settings.llm_model
         elif self.provider == "openai":
             if not settings.openai_api_key:
                 raise RuntimeError("OPENAI_API_KEY is required when LLM_PROVIDER=openai")
@@ -31,7 +39,12 @@ class LLMActivityGenerator:
         else:
             raise RuntimeError(f"Unsupported LLM_PROVIDER: {settings.llm_provider}")
 
-    def generate(self, profile: StudentProfile, rag_context: list[dict[str, object]]) -> Activity:
+    def generate(
+        self,
+        profile: StudentProfile,
+        rag_context: list[dict[str, object]],
+        activity_kind: str = "coding",
+    ) -> Activity:
         # Local import avoids a module cycle: the service owns the prompt contract.
         from .services import build_llm_prompt
 
@@ -43,7 +56,7 @@ class LLMActivityGenerator:
                     "Return only valid JSON. Do not use Markdown or add commentary."
                 ),
             },
-            {"role": "user", "content": build_llm_prompt(profile, rag_context)},
+            {"role": "user", "content": build_llm_prompt(profile, rag_context, activity_kind)},
         ]
 
         last_error: Exception | None = None
@@ -60,7 +73,9 @@ class LLMActivityGenerator:
                     request["response_format"] = {"type": "json_object"}
                 response = self.client.chat.completions.create(**request)
                 content = response.choices[0].message.content or ""
-                payload = self._normalize_activity_payload(self._parse_json(content), profile)
+                payload = self._normalize_activity_payload(
+                    self._parse_json(content), profile, activity_kind
+                )
                 parsed = Activity.model_validate(payload)
                 return parsed.model_copy(
                     update={"id": None, "source": "ai_generated", "approval_status": "pending"}
@@ -101,7 +116,9 @@ class LLMActivityGenerator:
         return parsed
 
     @staticmethod
-    def _normalize_activity_payload(payload: dict[str, object], profile: StudentProfile) -> dict[str, object]:
+    def _normalize_activity_payload(
+        payload: dict[str, object], profile: StudentProfile, activity_kind: str = "coding"
+    ) -> dict[str, object]:
         """Normalize reasonable model field variations before strict validation."""
         normalized = dict(payload)
 
@@ -127,17 +144,30 @@ class LLMActivityGenerator:
             if isinstance(steps, list):
                 normalized["steps"] = steps
 
-        if "hours" not in normalized:
-            normalized["hours"] = normalized.get("estimated_hours") or normalized.get("time_required")
-        if "difficulty" not in normalized:
-            normalized["difficulty"] = profile.skill_level
+        # Models occasionally include the key with a null/non-numeric value.
+        # Normalize that case before strict Activity validation so one malformed
+        # optional field does not make the whole assignment fail.
+        raw_hours = normalized.get("hours")
+        if raw_hours in (None, "", "null"):
+            raw_hours = normalized.get("estimated_hours") or normalized.get("time_required")
+        try:
+            normalized["hours"] = float(raw_hours)
+        except (TypeError, ValueError):
+            normalized["hours"] = min(2.0, float(profile.available_hours))
+        difficulty = str(normalized.get("difficulty") or profile.skill_level).strip().lower()
+        normalized["difficulty"] = difficulty if difficulty in {"beginner", "intermediate", "advanced"} else profile.skill_level
         if "department" not in normalized:
             normalized["department"] = profile.department
-        if "why_it_fits" not in normalized:
-            normalized["why_it_fits"] = (
-                f"This activity matches the student's {profile.department} department, "
-                f"skills ({', '.join(profile.skills)}), and selected SDGs ({', '.join(map(str, profile.sdg_interests))})."
-            )
+        why_it_fits = normalized.get("why_it_fits")
+        if isinstance(why_it_fits, list):
+            why_it_fits = " ".join(str(item).strip() for item in why_it_fits if str(item).strip())
+        normalized["why_it_fits"] = str(why_it_fits or (
+            f"This activity matches the student's {profile.department} department, "
+            f"skills ({', '.join(profile.skills)}), and selected SDGs ({', '.join(map(str, profile.sdg_interests))})."
+        )).strip()
+        normalized["submission_type"] = activity_kind if activity_kind in {"coding", "field", "media"} else "field"
+        if activity_kind == "field":
+            normalized["hours"] = min(float(normalized.get("hours") or 2), 4, profile.available_hours)
 
         description = str(normalized.get("description") or "").strip()
         normalized["problem_statement"] = str(

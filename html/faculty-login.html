@@ -17,7 +17,7 @@
   <!-- Custom Styles -->
   <link rel="stylesheet" href="../css/styles.css" />
 </head>
-<body>
+<body class="faculty-auth-page">
 
   <nav class="site-navbar py-2 px-3 px-md-4">
     <div class="d-flex justify-content-between align-items-center">
@@ -46,29 +46,8 @@
         <p class="text-muted small">Monitor student progress, review submissions & create SDG activities</p>
       </div>
 
-      <!-- Social Sign In Options (Google, GitHub, Facebook) -->
-      <div class="mb-3">
-        <label class="form-label small fw-bold text-muted d-block text-center mb-2">1-Click Faculty Access</label>
-        <div class="social-auth-grid">
-          <button type="button" class="social-auth-btn btn-social-faculty" data-provider="google" title="Sign In with Google">
-            <i class="fa-brands fa-google text-danger"></i> Google
-          </button>
-          <button type="button" class="social-auth-btn btn-social-faculty" data-provider="github" title="Sign In with GitHub">
-            <i class="fa-brands fa-github text-dark"></i> GitHub
-          </button>
-          <button type="button" class="social-auth-btn btn-social-faculty" data-provider="facebook" title="Sign In with Facebook">
-            <i class="fa-brands fa-facebook text-primary"></i> Facebook
-          </button>
-        </div>
-      </div>
-
       <div class="auth-divider">
         <span>or with institutional credentials</span>
-      </div>
-
-      <div class="auth-nav-pills">
-        <button id="faculty-tab-login" class="active">Faculty Sign In</button>
-        <button id="faculty-tab-signup">Faculty Registration</button>
       </div>
 
       <!-- Faculty Login Form -->
@@ -111,6 +90,18 @@
             <i class="fa-solid fa-arrow-right-to-bracket me-2"></i> Access Faculty Dashboard
           </button>
         </form>
+        <div class="student-social-login mt-4 pt-3 border-top">
+          <label class="form-label small fw-bold text-muted d-block text-center mb-2">Or continue with</label>
+          <div class="social-auth-grid">
+            <button type="button" class="social-auth-btn btn-social-faculty" data-provider="google" title="Sign In with Google"><i class="fa-brands fa-google text-danger"></i> Google</button>
+            <button type="button" class="social-auth-btn btn-social-faculty" data-provider="github" title="Sign In with GitHub"><i class="fa-brands fa-github text-dark"></i> GitHub</button>
+            <button type="button" class="social-auth-btn btn-social-faculty" data-provider="facebook" title="Sign In with Facebook"><i class="fa-brands fa-facebook text-primary"></i> Facebook</button>
+          </div>
+        </div>
+        <div class="auth-switch-row mt-4 text-center">
+          <span class="small text-muted">New faculty member?</span>
+          <button type="button" id="faculty-tab-signup" class="auth-link-button">Create an account</button>
+        </div>
       </div>
 
       <!-- Faculty Sign Up Form -->
@@ -185,6 +176,10 @@
             <i class="fa-solid fa-user-tie me-2"></i> Register Faculty Account
           </button>
         </form>
+        <div class="auth-switch-row mt-4 text-center">
+          <span class="small text-muted">Already registered?</span>
+          <button type="button" id="faculty-tab-login" class="auth-link-button">Back to Sign In</button>
+        </div>
       </div>
     </div>
   </main>

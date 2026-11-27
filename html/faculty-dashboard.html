@@ -74,8 +74,14 @@
   <main id="faculty-main-content" class="py-4 d-none">
     <div class="container">
       <nav class="dashboard-subnav-tabs" aria-label="Faculty Navigation">
-        <button class="subnav-tab-btn active" data-faculty-tab="student-progress">
-          <i class="fa-solid fa-clipboard-check"></i> Submissions Review & Student Roster
+        <button class="subnav-tab-btn active" data-faculty-tab="overview">
+          <i class="fa-solid fa-chart-pie"></i> Overview
+        </button>
+        <button class="subnav-tab-btn" data-faculty-tab="students">
+          <i class="fa-solid fa-users"></i> Students & Activities
+        </button>
+        <button class="subnav-tab-btn" data-faculty-tab="submissions">
+          <i class="fa-solid fa-file-circle-check"></i> Student Submissions
         </button>
       </nav>
 
@@ -103,20 +109,42 @@
       <div class="modal-content card-glass border-0">
         <div class="modal-header border-bottom">
           <div>
-            <h5 class="modal-title fw-bold"><i class="fa-solid fa-comment-dots text-danger me-2"></i>Reject Activity</h5>
-            <small class="text-muted">This message will be shown to the student.</small>
+            <h5 class="modal-title fw-bold"><i class="fa-solid fa-comment-dots text-warning me-2"></i>Request Changes</h5>
+            <small class="text-muted">This feedback will be shown in the student’s activity page.</small>
           </div>
           <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
         </div>
         <form id="faculty-reject-activity-form">
           <div class="modal-body p-4">
-            <label for="faculty-rejection-note" class="form-label small fw-bold">Reason for rejection</label>
+            <label for="faculty-rejection-note" class="form-label small fw-bold">Feedback for the student</label>
             <textarea id="faculty-rejection-note" class="form-control" rows="5" maxlength="1000" placeholder="Explain what the student should change..." required></textarea>
             <div class="form-text">Please give clear and helpful feedback.</div>
           </div>
           <div class="modal-footer border-top">
             <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
-            <button type="submit" class="btn btn-danger"><i class="fa-solid fa-paper-plane me-1"></i> Send Rejection</button>
+            <button type="submit" class="btn btn-warning"><i class="fa-solid fa-paper-plane me-1"></i> Send Feedback</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal fade" id="facultyReviewActivityModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-lg">
+      <div class="modal-content card-glass border-0">
+        <div class="modal-header border-bottom">
+          <div>
+            <h5 class="modal-title fw-bold"><i class="fa-solid fa-clipboard-check text-primary me-2"></i>Review AI Activity</h5>
+            <small class="text-muted">Review exactly what the student will see before approving or rejecting.</small>
+          </div>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+        </div>
+        <form id="faculty-review-activity-form">
+          <div class="modal-body p-4" id="faculty-review-activity-body"></div>
+          <div class="modal-footer border-top">
+            <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+            <button type="button" class="btn btn-outline-danger" id="btn-faculty-review-reject"><i class="fa-solid fa-xmark me-1"></i> Reject</button>
+            <button type="submit" class="btn btn-success" id="btn-faculty-review-approve"><i class="fa-solid fa-check me-1"></i> Approve Activity</button>
           </div>
         </form>
       </div>
@@ -127,12 +155,12 @@
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="../js/supabase-config.js"></script>
-  <script src="../js/supabase-client.js"></script>
+  <script src="../js/supabase-client.js?v=auth-refresh-20261127"></script>
   <script src="../js/data.js"></script>
-  <script src="../js/state.js"></script>
+  <script src="../js/state.js?v=auth-realtime-20261127"></script>
   <script src="../js/ai-engine.js"></script>
   <script src="../js/chatbot.js"></script>
-  <script src="../js/app.js"></script>
+  <script src="../js/app.js?v=faculty-dashboard-20261125-r2"></script>
   <script>
     document.addEventListener("DOMContentLoaded", () => {
       let authReady = false;
@@ -153,9 +181,8 @@
           if (profileDropdown) profileDropdown.classList.remove("d-none");
           const nameEl = document.getElementById("nav-faculty-name");
           if (nameEl) nameEl.textContent = s.currentUser.name;
-          window.appController.renderFacultyDashboard(s);
-          window.appController.loadFacultyPendingActivities();
-          window.appController.loadFacultyRoster();
+          // app.js owns dashboard rendering; this guard only controls access
+          // visibility so tab changes do not render the page twice.
         }
       }
 
@@ -163,9 +190,10 @@
       window.appState.subscribe(applyAuthGuard);
       if (window.appState.isRemoteAuthEnabled()) {
         window.appState.restoreRemoteSession("faculty")
-          .then(() => {
+          .then(result => {
             authReady = true;
             applyAuthGuard(window.appState.state);
+            if (result) window.appState.startRemoteAuthMonitoring("faculty");
           })
           .catch(error => {
             console.error("Faculty session restore failed", error);

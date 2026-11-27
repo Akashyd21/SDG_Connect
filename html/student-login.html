@@ -48,30 +48,8 @@
         <p class="text-muted small">Sign in or register to receive tailored AI SDG activities and project guidance</p>
       </div>
 
-      <!-- Social Sign In Options (Google, GitHub, Facebook) -->
-      <div class="mb-3">
-        <label class="form-label small fw-bold text-muted d-block text-center mb-2">1-Click Fast Access</label>
-        <div class="social-auth-grid">
-          <button type="button" class="social-auth-btn btn-social-student" data-provider="google" title="Sign In with Google">
-            <i class="fa-brands fa-google text-danger"></i> Google
-          </button>
-          <button type="button" class="social-auth-btn btn-social-student" data-provider="github" title="Sign In with GitHub">
-            <i class="fa-brands fa-github text-dark"></i> GitHub
-          </button>
-          <button type="button" class="social-auth-btn btn-social-student" data-provider="facebook" title="Sign In with Facebook">
-            <i class="fa-brands fa-facebook text-primary"></i> Facebook
-          </button>
-        </div>
-      </div>
-
       <div class="auth-divider">
         <span>or with institutional credentials</span>
-      </div>
-
-      <!-- Auth Switch Tabs -->
-      <div class="auth-nav-pills">
-        <button id="student-tab-login" class="active">Student Sign In</button>
-        <button id="student-tab-signup">New Student Registration</button>
       </div>
 
       <!-- Student Login Form -->
@@ -115,6 +93,20 @@
             <i class="fa-solid fa-arrow-right-to-bracket me-2"></i> Sign In to Student Portal
           </button>
         </form>
+
+        <!-- Social sign-in stays at the bottom of the sign-in option. -->
+        <div class="student-social-login mt-4 pt-3 border-top">
+          <label class="form-label small fw-bold text-muted d-block text-center mb-2">Or continue with</label>
+          <div class="social-auth-grid">
+            <button type="button" class="social-auth-btn btn-social-student" data-provider="google" title="Sign In with Google"><i class="fa-brands fa-google text-danger"></i> Google</button>
+            <button type="button" class="social-auth-btn btn-social-student" data-provider="github" title="Sign In with GitHub"><i class="fa-brands fa-github text-dark"></i> GitHub</button>
+            <button type="button" class="social-auth-btn btn-social-student" data-provider="facebook" title="Sign In with Facebook"><i class="fa-brands fa-facebook text-primary"></i> Facebook</button>
+          </div>
+        </div>
+        <div class="auth-switch-row mt-4 text-center">
+          <span class="small text-muted">New student?</span>
+          <button type="button" id="student-tab-signup" class="auth-link-button">Create an account</button>
+        </div>
       </div>
 
       <!-- Student Sign Up Form -->
@@ -279,6 +271,10 @@
             <i class="fa-solid fa-user-plus me-2"></i> Register Student Account
           </button>
         </form>
+        <div class="auth-switch-row mt-4 text-center">
+          <span class="small text-muted">Already registered?</span>
+          <button type="button" id="student-tab-login" class="auth-link-button">Back to Sign In</button>
+        </div>
       </div>
     </div>
   </main>
@@ -526,13 +522,21 @@
       document.querySelectorAll(".btn-social-student").forEach(btn => {
         btn.addEventListener("click", async () => {
           const provider = btn.getAttribute("data-provider");
-          const res = window.appState.socialLoginStudent(provider);
-          if (res.success) {
-            await window.sdgNotify(`Verified via ${provider.toUpperCase()}!\nWelcome, ${res.user.name}.`, { kind: "success", title: "Sign-in successful" });
-            window.location.href = "student-dashboard.html";
-          } else {
-            alert(res.message);
+          if (provider === "google" && window.sdgSupabaseEnabled) {
+            try {
+              btn.disabled = true;
+              btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Connecting to Google...';
+              await window.appState.signInWithGoogle("student");
+            } catch (error) {
+              btn.disabled = false;
+              btn.innerHTML = '<i class="fa-brands fa-google text-danger"></i> Google';
+              alert(error.message || "Google sign-in failed. Please try again.");
+            }
+            return;
           }
+
+          const res = window.appState.socialLoginStudent(provider);
+          alert(res.message);
         });
       });
 

@@ -47,8 +47,21 @@ class ActivityRepository:
         ).execute()
         return result.data or []
 
-    def create_pending_activity(self, activity: dict[str, Any], student_id: str) -> dict[str, Any]:
-        payload = {**activity, "source": "ai_generated", "approval_status": "pending", "requested_by": student_id}
+    def create_pending_activity(
+        self,
+        activity: dict[str, Any],
+        student_id: str,
+        stage: str = "single",
+        prerequisite_activity_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload = {
+            **activity,
+            "source": "ai_generated",
+            "approval_status": "pending",
+            "requested_by": student_id,
+            "stage": stage,
+            "prerequisite_activity_id": prerequisite_activity_id,
+        }
         result = self.client.table("activities").insert(payload).execute()
         return result.data[0]
 
@@ -103,7 +116,33 @@ class ActivityRepository:
             .limit(limit)
             .execute()
         )
-        return result.data or []
+        rows = result.data or []
+        if not rows:
+            return []
+
+        # A field-stage activity is released only after the prerequisite
+        # coding activity has an approved submission.
+        prerequisite_ids = {
+            row.get("prerequisite_activity_id")
+            for row in rows
+            if row.get("stage") == "field" and row.get("prerequisite_activity_id")
+        }
+        if not prerequisite_ids:
+            return rows
+        approved = (
+            self.client.table("submissions")
+            .select("activity_id")
+            .eq("student_id", student_id)
+            .eq("submission_status", "approved")
+            .in_("activity_id", list(prerequisite_ids))
+            .execute()
+        ).data or []
+        approved_ids = {row.get("activity_id") for row in approved}
+        return [
+            row for row in rows
+            if row.get("stage") != "field"
+            or row.get("prerequisite_activity_id") in approved_ids
+        ]
 
     def list_students_by_department(self, department: str) -> list[dict[str, Any]]:
         department = " ".join(department.strip().split())
@@ -125,6 +164,12 @@ class ActivityRepository:
             .in_("requested_by", student_ids)
             .execute()
         ).data or []
+        submissions = (
+            self.client.table("submissions")
+            .select("student_id,submission_status")
+            .in_("student_id", student_ids)
+            .execute()
+        ).data or []
         ongoing = (
             self.client.table("ongoing_tasks")
             .select("student_id,status")
@@ -135,6 +180,9 @@ class ActivityRepository:
         activity_statuses: dict[str, set[str]] = {}
         for activity in activities:
             activity_statuses.setdefault(activity["requested_by"], set()).add(activity["approval_status"])
+        submission_statuses: dict[str, set[str]] = {}
+        for submission in submissions:
+            submission_statuses.setdefault(submission["student_id"], set()).add(submission["submission_status"])
         ongoing_statuses: dict[str, set[str]] = {}
         for task in ongoing:
             ongoing_statuses.setdefault(task["student_id"], set()).add(task["status"])
@@ -144,12 +192,15 @@ class ActivityRepository:
             student_id = profile["id"]
             statuses = activity_statuses.get(student_id, set())
             active_work = ongoing_statuses.get(student_id, set()) - {"completed"}
-            if (profile.get("tasks_completed_count") or 0) > 0:
+            statuses_for_student = submission_statuses.get(student_id, set())
+            if "approved" in statuses_for_student or (profile.get("tasks_completed_count") or 0) > 0:
                 workflow_status = "completed"
+            elif "pending" in statuses or "approved" in statuses:
+                # A generated or faculty-approved task remains pending until
+                # the student's submission receives marks and is approved.
+                workflow_status = "pending"
             elif active_work:
                 workflow_status = "in_progress"
-            elif "approved" in statuses:
-                workflow_status = "approved"
             else:
                 workflow_status = "not_started"
             result.append({**profile, "workflow_status": workflow_status})
@@ -157,6 +208,46 @@ class ActivityRepository:
 
     def add_feedback(self, feedback: dict[str, Any]) -> None:
         self.client.table("activity_feedback").insert(feedback).execute()
+
+    def list_pending_submissions(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return submission evidence for the faculty review queue."""
+        result = (
+            self.client.table("submissions")
+            .select("*, profiles(name,usn,department), activities(title,submission_type,sdgs)")
+            .order("submitted_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+        return result.data or []
+
+    def list_student_submissions(self, student_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        result = (
+            self.client.table("submissions")
+            .select("*")
+            .eq("student_id", student_id)
+            .order("submitted_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+        return result.data or []
+
+    def review_submission(self, submission_id: str, decision: str, faculty_feedback: str, points_awarded: int) -> dict[str, Any]:
+        result = self.client.rpc(
+            "review_submission_and_award",
+            {
+                "p_submission_id": submission_id,
+                "p_decision": decision,
+                "p_feedback": faculty_feedback,
+                "p_points": points_awarded,
+            },
+        ).execute()
+        if not result.data:
+            raise ValueError("Submission was not found")
+        return result.data if isinstance(result.data, dict) else result.data[0]
+
+    def get_activity(self, activity_id: str) -> dict[str, Any] | None:
+        result = self.client.table("activities").select("*").eq("id", activity_id).limit(1).execute()
+        return result.data[0] if result.data else None
 
     def active_assignment(self, student_id: str) -> dict[str, Any] | None:
         """Return the student's current workflow record, if it exists."""
@@ -173,7 +264,92 @@ class ActivityRepository:
             .limit(1)
             .execute()
         )
-        return result.data[0] if result.data else None
+        rows = result.data or []
+        if not rows:
+            return None
+        approved = (
+            self.client.table("submissions")
+            .select("activity_id")
+            .eq("student_id", student_id)
+            .in_("activity_id", [row["activity_id"] for row in rows])
+            .eq("submission_status", "approved")
+            .execute()
+        ).data or []
+        approved_ids = {row.get("activity_id") for row in approved}
+        active_row = next((row for row in rows if row["activity_id"] not in approved_ids), None)
+        if active_row:
+            return active_row
+
+        # AI-generated activities may exist before the student enrolls them in
+        # ongoing_tasks. Treat pending/approved activities without an approved
+        # submission as active too, so concurrent or repeated requests cannot
+        # create another task from a stale frontend.
+        activities = (
+            self.client.table("activities")
+            .select("id,approval_status,created_at")
+            .eq("requested_by", student_id)
+            .in_("approval_status", ["pending", "approved"])
+            .order("created_at", desc=True)
+            .limit(20)
+            .execute()
+        ).data or []
+        if not activities:
+            return None
+        activity_ids = [row["id"] for row in activities]
+        approved_submissions = (
+            self.client.table("submissions")
+            .select("activity_id")
+            .eq("student_id", student_id)
+            .eq("submission_status", "approved")
+            .in_("activity_id", activity_ids)
+            .execute()
+        ).data or []
+        completed_ids = {row.get("activity_id") for row in approved_submissions}
+        return next((row for row in activities if row["id"] not in completed_ids), None)
+
+    def completed_primary_activity_id(self, student_id: str) -> str | None:
+        """Return the latest coding or media task with faculty-approved marks."""
+        submitted = (
+            self.client.table("submissions")
+            .select("activity_id,submitted_at")
+            .eq("student_id", student_id)
+            .eq("submission_status", "approved")
+            .order("submitted_at", desc=True)
+            .limit(20)
+            .execute()
+        ).data or []
+        if not submitted:
+            return None
+        activity_ids = [row["activity_id"] for row in submitted]
+        coding = (
+            self.client.table("activities")
+            .select("id")
+            .in_("id", activity_ids)
+            .in_("submission_type", ["coding", "media"])
+            .limit(1)
+            .execute()
+        ).data or []
+        return coding[0]["id"] if coding else None
+
+    def acquire_assignment_lock(self, student_id: str) -> bool:
+        result = self.client.rpc("acquire_assignment_lock", {"p_student_id": student_id}).execute()
+        return bool(result.data)
+
+    def release_assignment_lock(self, student_id: str) -> None:
+        self.client.rpc("release_assignment_lock", {"p_student_id": student_id}).execute()
+
+    def list_leaderboard(self, limit: int = 100) -> list[dict[str, Any]]:
+        result = (
+            self.client.table("profiles")
+            .select("id,name,usn,department,points,tasks_completed_count,avatar,badges")
+            .eq("role", "student")
+            .order("points", desc=True)
+            .order("tasks_completed_count", desc=True)
+            .order("name")
+            .limit(limit)
+            .execute()
+        )
+        return result.data or []
 
     def approve_activity(self, activity_id: str, approved: bool, note: str | None) -> None:
         status = "approved" if approved else "rejected"

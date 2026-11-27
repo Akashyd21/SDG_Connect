@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://127.0.0.1:11434/v1"
     ollama_api_key: str = ""
     ollama_model: str = "gemma4:31b-cloud"
+    groq_api_key: str = ""
     openai_api_key: str = ""
     llm_model: str = "gpt-5-mini"
     embedding_model: str = "BAAI/bge-large-en-v1.5"

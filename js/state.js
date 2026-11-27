@@ -56,11 +56,12 @@ class AppState {
       currentUser: null,
       userRole: "guest",
       studentSubPage: "progress",
-      facultySubPage: "student-progress",
+      facultySubPage: "overview",
 
       activities: [],
       submissions: [],
       students: [],
+      leaderboard: [],
       faculty: [],
       quizzes: [...(window.SDG_DATA?.quizzes || [])],
       quizProgress: {},
@@ -118,13 +119,18 @@ class AppState {
   }
 
   async authRequest(path, payload) {
-    const response = await fetch(`${this.getApiBaseUrl()}${path}`, {
+      const response = await window.sdgApiFetch(`${this.getApiBaseUrl()}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || "Authentication service unavailable");
+    if (!response.ok) {
+      const detail = Array.isArray(data.detail)
+        ? data.detail.map(item => `${Array.isArray(item.loc) ? item.loc.join(".") : "field"}: ${item.msg}`).join("; ")
+        : (data.detail || "Authentication service unavailable");
+      throw new Error(detail);
+    }
     if (data.access_token && data.refresh_token) {
       const { error } = await window.sdgSupabase.auth.setSession({
         access_token: data.access_token,
@@ -197,6 +203,128 @@ class AppState {
     return true;
   }
 
+  // Keep an already-open dashboard in sync when the Auth user/profile is
+  // removed from Supabase in another session (for example, by an admin).
+  startRemoteAuthMonitoring(requiredRole) {
+    if (!this.isRemoteAuthEnabled() || !this.state.currentUser?.id) return () => {};
+
+    const studentId = this.state.currentUser.id;
+    let invalidated = false;
+    let fallbackTimer = null;
+    let channel = null;
+
+    const invalidate = (reason) => {
+      if (invalidated) return;
+      invalidated = true;
+      console.warn(`Remote ${requiredRole} session invalidated: ${reason}`);
+      this.state.currentUser = null;
+      this.state.userRole = "guest";
+      this.clearRemoteCache(requiredRole);
+      this.save();
+      // Keep the UI on the current page so its existing auth guard can show
+      // the login action immediately. Sign out locally on the next turn so we
+      // do not call Supabase Auth from inside its auth callback.
+      setTimeout(() => window.sdgSupabase.auth.signOut({ scope: "local" }), 0);
+    };
+
+    const { data: authListener } = window.sdgSupabase.auth.onAuthStateChange((event, session) => {
+      if ((event === "SIGNED_OUT" || event === "USER_DELETED") && !session) {
+        invalidate(event);
+      }
+    });
+
+    channel = window.sdgSupabase
+      .channel(`profile-presence-${requiredRole}-${studentId}`)
+      .on("postgres_changes", {
+        event: "DELETE",
+        schema: "public",
+        table: "profiles",
+        filter: `id=eq.${studentId}`
+      }, () => invalidate("profile deleted"))
+      .on("postgres_changes", {
+        event: "*",
+        schema: "public",
+        table: "profiles",
+        ...(requiredRole === "student" ? { filter: `id=eq.${studentId}` } : {})
+      }, async () => {
+        if (invalidated || requiredRole !== "faculty" || !window.appController) return;
+        window.appController.facultyRosterLoadedFor = null;
+        await window.appController.loadFacultyRoster();
+        window.appController.renderFacultyDashboard(this.state);
+      })
+      .on("postgres_changes", {
+        event: "*",
+        schema: "public",
+        table: "ongoing_tasks",
+        ...(requiredRole === "student" ? { filter: `student_id=eq.${studentId}` } : {})
+      }, async () => {
+        if (invalidated) return;
+        if (requiredRole === "student") {
+          await this.loadRemoteStudentWorkflow(studentId);
+          if (window.appController) window.appController.renderStudentDashboard(this.state);
+        } else if (window.appController) {
+          window.appController.facultyRosterLoadedFor = null;
+          await window.appController.loadFacultyRoster();
+          window.appController.renderFacultyDashboard(this.state);
+        }
+      })
+      .on("postgres_changes", {
+        event: "*",
+        schema: "public",
+        table: "activities"
+      }, async () => {
+        if (invalidated) return;
+        if (requiredRole === "student") {
+          this.studentActivitiesLoadedFor = null;
+          await this.loadRemoteStudentWorkflow(studentId);
+          if (window.appController) window.appController.renderStudentDashboard(this.state);
+        } else {
+          window.appController && (window.appController.pendingActivitiesLoadedFor = null);
+          if (window.appController) {
+            window.appController.facultyRosterLoadedFor = null;
+            await window.appController.loadFacultyRoster();
+            window.appController.renderFacultyDashboard(this.state);
+          }
+        }
+      })
+      .on("postgres_changes", {
+        event: "*",
+        schema: "public",
+        table: "submissions",
+        ...(requiredRole === "student" ? { filter: `student_id=eq.${studentId}` } : {})
+      }, async () => {
+        if (invalidated) return;
+        if (requiredRole === "student") {
+          this.studentSubmissionsLoadedFor = null;
+          if (window.appController) await window.appController.loadStudentSubmissions(this.state.currentUser);
+        } else if (window.appController) {
+          window.appController.facultySubmissionsLoaded = false;
+          await window.appController.loadFacultySubmissions(this.state.currentUser);
+        }
+        if (window.appController && requiredRole === "faculty") {
+          window.appController.renderFacultyDashboard(this.state);
+        }
+      })
+      .subscribe();
+
+    // Safety net if Realtime is unavailable or the publication has not yet
+    // been enabled in Supabase. This is intentionally infrequent; the normal
+    // path is the realtime DELETE event above.
+    fallbackTimer = window.setInterval(async () => {
+      if (invalidated) return;
+      const { data, error } = await window.sdgSupabase
+        .from("profiles").select("id").eq("id", studentId).eq("role", requiredRole).maybeSingle();
+      if (!error && !data) invalidate("profile no longer exists");
+    }, 15000);
+
+    return () => {
+      invalidated = true;
+      if (fallbackTimer) window.clearInterval(fallbackTimer);
+      authListener?.subscription?.unsubscribe();
+      if (channel) window.sdgSupabase.removeChannel(channel);
+    };
+  }
+
   clearRemoteCache(role) {
     this.state.students = role === "student" ? [] : this.state.students.filter(item => item.id === this.state.currentUser?.id && role === "student");
     this.state.faculty = role === "faculty" ? [] : this.state.faculty.filter(item => item.id === this.state.currentUser?.id && role === "faculty");
@@ -217,7 +345,7 @@ class AppState {
       console.error("Could not load current student task", error);
       return;
     }
-    this.state.studentOngoingTasks = (data || []).map(task => ({
+    const nextTasks = (data || []).map(task => ({
       id: task.id,
       taskId: task.activity_id,
       studentId,
@@ -227,7 +355,10 @@ class AppState {
       aiMatchRationale: task.ai_match_rationale || "",
       deadline: task.deadline || null
     }));
-    this.save();
+    if (JSON.stringify(this.state.studentOngoingTasks) !== JSON.stringify(nextTasks)) {
+      this.state.studentOngoingTasks = nextTasks;
+      this.save();
+    }
   }
 
   async remoteLoginStudent(identifier, password) {
@@ -243,6 +374,33 @@ class AppState {
     this.save();
     await this.loadRemoteStudentWorkflow(student.id);
     return { success: true, user: student, backend: "supabase" };
+  }
+
+  // Start a real Google OAuth flow. Supabase stores the resulting session
+  // tokens in its own managed browser storage, refreshes the short-lived JWT
+  // automatically, and returns to the protected dashboard after Google
+  // verification is complete.
+  async signInWithGoogle(role = "student") {
+    if (!this.isRemoteAuthEnabled()) {
+      return {
+        success: false,
+        message: "Google sign-in requires the Supabase authentication configuration."
+      };
+    }
+
+    const redirectTo = new URL(
+      role === "faculty" ? "faculty-dashboard.html" : "student-dashboard.html",
+      window.location.href
+    ).toString();
+    const { error } = await window.sdgSupabase.auth.signInWithOAuth({
+      provider: "google",
+      options: {
+        redirectTo,
+        queryParams: { access_type: "offline", prompt: "select_account" }
+      }
+    });
+    if (error) throw error;
+    return { success: true, redirecting: true };
   }
 
   async remoteSignupStudent(formData) {
@@ -680,6 +838,7 @@ class AppState {
     const student = this.state.currentUser || this.state.students[0];
     const task = this.state.activities.find(t => t.id === submissionData.taskId);
     const isDl = task ? task.taskType === "technical_dl_project" : (submissionData.taskType === "technical_dl_project");
+    const isMedia = task ? task.taskType === "media_activity" : (submissionData.taskType === "media_activity");
 
     const newSub = {
       id: isDl ? "SUB-DL-" + Math.floor(900 + Math.random() * 1000) : "SUB-" + Math.floor(900 + Math.random() * 1000),
@@ -691,12 +850,14 @@ class AppState {
       studentName: student.name,
       usn: student.usn,
       department: student.department,
-      taskType: isDl ? "technical_dl_project" : "field_activity",
+      taskType: isDl ? "technical_dl_project" : (isMedia ? "media_activity" : "field_activity"),
       submittedAt: new Date().toISOString().replace("T", " ").substring(0, 19),
       impactSummary: submissionData.impactSummary,
       githubRepoUrl: submissionData.githubRepoUrl || null,
       colabNotebookUrl: submissionData.colabNotebookUrl || null,
       liveDemoUrl: submissionData.liveDemoUrl || null,
+      videoFileName: submissionData.videoFileName || null,
+      sourceFileName: submissionData.sourceFileName || null,
       location: submissionData.location || null,
       imageUrl: submissionData.imageUrl || null,
       submissionStatus: submissionData.submissionStatus || "submitted",
@@ -707,12 +868,31 @@ class AppState {
     this.state.submissions.unshift(newSub);
 
     this.save();
-    this.saveRemoteSubmission(newSub);
+    this.saveRemoteSubmission(newSub, submissionData.files || {});
     return newSub;
   }
 
-  async saveRemoteSubmission(submission) {
+  async uploadSubmissionFile(file, studentId, taskId, kind) {
+    if (!file || !window.sdgSupabase) return null;
+    const safeName = String(file.name || "evidence").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const path = `${studentId}/${taskId}/${Date.now()}-${kind}-${safeName}`;
+    const { error } = await window.sdgSupabase.storage
+      .from("submission-evidence")
+      .upload(path, file, { upsert: false, contentType: file.type || "application/octet-stream" });
+    if (error) {
+      console.error(`Could not upload ${kind} evidence to Supabase Storage`, error);
+      return null;
+    }
+    return path;
+  }
+
+  async saveRemoteSubmission(submission, files = {}) {
     if (!this.isRemoteAuthEnabled() || !this.state.currentUser?.id) return;
+    const [imagePath, videoPath, sourcePath] = await Promise.all([
+      this.uploadSubmissionFile(files.fieldImage, this.state.currentUser.id, submission.taskId, "field"),
+      this.uploadSubmissionFile(files.mediaVideo, this.state.currentUser.id, submission.taskId, "video"),
+      this.uploadSubmissionFile(files.mediaSource, this.state.currentUser.id, submission.taskId, "source")
+    ]);
     const { error } = await window.sdgSupabase.from("submissions").insert({
       student_id: this.state.currentUser.id,
       activity_id: submission.taskId,
@@ -722,10 +902,19 @@ class AppState {
       project_summary: submission.impactSummary,
       github_repo_url: submission.githubRepoUrl,
       live_demo_url: submission.liveDemoUrl,
+      source_file_name: submission.sourceFileName,
+      source_file_url: sourcePath || submission.sourceFileUrl || null,
+      video_file_url: videoPath,
+      commit_sha: submission.verification?.workflow?.commitSha || null,
+      raw_asset_hash: submission.verification?.fileHash || null,
+      capture_challenge: submission.captureChallenge || null,
+      captured_at: submission.submittedAt,
+      verification_status: submission.verification?.status || "needs_review",
+      automated_checks: submission.verification || {},
       notebook_url: submission.colabNotebookUrl,
       colab_notebook_url: submission.colabNotebookUrl,
       location: submission.location,
-      image_url: submission.imageUrl,
+      image_url: imagePath || submission.imageUrl,
       verification: submission.verification || {},
       submission_status: submission.submissionStatus
     });
@@ -742,7 +931,48 @@ class AppState {
       throw new Error("Marks must be a whole number between 0 and 100");
     }
 
-    sub.submissionStatus = decision === "approve" ? "approved" : (decision === "reject" ? "rejected" : "needs_changes");
+    if (this.isRemoteAuthEnabled() && sub.id && /^[0-9a-f-]{36}$/i.test(sub.id)) {
+      const apiBaseUrl = window.SDG_SUPABASE_CONFIG?.apiBaseUrl;
+      const response = await window.sdgApiFetch(`${apiBaseUrl}/admin/submissions/${encodeURIComponent(sub.id)}/review`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision: decision === "approve" ? "approve" : "request_changes",
+          faculty_feedback: feedback,
+          points_awarded: awardedMarks
+        })
+      });
+      if (!response.ok) {
+        const detail = await response.text();
+        await window.sdgNotify(`Faculty decision could not be saved (${response.status}). ${detail}`, {
+          kind: "error",
+          title: "Review update failed"
+        });
+        return null;
+      }
+      // Refresh the authoritative leaderboard fields immediately after the
+      // server awards points, so the student dashboard reflects the decision.
+      if (decision === "approve" && this.state.currentUser?.id) {
+        const { data: refreshedProfile, error: profileError } = await window.sdgSupabase
+          .from("profiles")
+          .select("points,tasks_completed_count,ongoing_tasks_count,sdg_coverage,badges")
+          .eq("id", this.state.currentUser.id)
+          .single();
+        if (!profileError && refreshedProfile) {
+          Object.assign(this.state.currentUser, {
+            points: refreshedProfile.points,
+            tasksCompletedCount: refreshedProfile.tasks_completed_count,
+            ongoingTasksCount: refreshedProfile.ongoing_tasks_count,
+            sdgCoverage: refreshedProfile.sdg_coverage || {},
+            badges: refreshedProfile.badges || []
+          });
+          const rosterStudent = this.state.students.find(item => item.id === this.state.currentUser.id);
+          if (rosterStudent) Object.assign(rosterStudent, this.state.currentUser);
+        }
+      }
+    }
+
+    sub.submissionStatus = decision === "approve" ? "approved" : "needs_changes";
     sub.facultyFeedback = feedback;
 
     if (decision === "approve") {
@@ -758,13 +988,6 @@ class AppState {
     }
 
     this.save();
-    if (this.isRemoteAuthEnabled() && sub.id && /^[0-9a-f-]{36}$/i.test(sub.id)) {
-      const { error } = await window.sdgSupabase.from("submissions").update({
-        submission_status: sub.submissionStatus,
-        points_awarded: sub.pointsAwarded || 0
-      }).eq("id", sub.id);
-      if (error) console.error("Could not save submission review to Supabase", error);
-    }
     return sub;
   }
 
@@ -791,3 +1014,10 @@ class AppState {
 }
 
 window.appState = new AppState();
+
+// A protected API call can discover an expired session before Supabase emits
+// its auth event. Clear the stale dashboard session once and return to login.
+window.addEventListener("sdg-auth-expired", () => {
+  if (!window.appState.state.currentUser) return;
+  window.appState.logout().catch(error => console.warn("Expired session logout failed", error));
+}, { once: true });

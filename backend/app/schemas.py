@@ -88,7 +88,7 @@ class Activity(BaseModel):
     department: str
     source: Literal["catalog", "ai_generated"] = "catalog"
     approval_status: Literal["approved", "pending"] = "approved"
-    submission_type: Literal["coding", "field"] = "field"
+    submission_type: Literal["coding", "field", "media"] = "field"
     problem_statement: str | None = None
     teaching_goals: list[str] = Field(default_factory=list)
     sdg_relation: str | None = None
@@ -101,6 +101,8 @@ class Activity(BaseModel):
     evaluation_criteria: list[str] = Field(default_factory=list)
     deadline: date | None = None
     score: float | None = None
+    stage: Literal["single", "coding", "field", "media"] = "single"
+    prerequisite_activity_id: str | None = None
 
 
 class RecommendationResponse(BaseModel):
@@ -152,3 +154,21 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     reply: str
+
+
+class SubmissionAlignmentRequest(BaseModel):
+    activity_id: str
+    submission_type: Literal["coding", "field", "media"]
+    summary: str = ""
+    github_repo_url: str | None = None
+    video_file_name: str | None = None
+    source_file_name: str | None = None
+    location: str | None = None
+    field_evidence: bool = False
+    verification: dict[str, object] = Field(default_factory=dict)
+
+
+class SubmissionReviewRequest(BaseModel):
+    decision: Literal["approve", "request_changes"]
+    faculty_feedback: str = Field(default="", max_length=2000)
+    points_awarded: int = Field(default=0, ge=0, le=100)

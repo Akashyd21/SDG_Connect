@@ -171,10 +171,19 @@
               <input type="url" id="submission-notebook-url" class="form-control form-control-sm" placeholder="https://colab.research.google.com/..." />
             </div>
 
+            <div id="media-submission-fields" class="mb-3 d-none">
+              <div class="alert alert-primary py-2 small">Submit the final video and the editable project/source file. Faculty will review the editing process and SDG alignment.</div>
+              <label class="form-label small fw-bold">Final Video</label>
+              <input type="file" id="media-final-video-file" class="form-control form-control-sm mb-3" accept="video/*" />
+              <label class="form-label small fw-bold">Editable Project / Source File</label>
+              <input type="file" id="media-source-project-file" class="form-control form-control-sm" accept=".aep,.prproj,.drp,.kdenlive,.zip,.rar" />
+            </div>
+
             <div id="field-activity-submission-fields" class="mb-3 d-none">
               <div class="alert alert-primary py-2 small">Upload a proof photo and capture your current campus location. Faculty will review the evidence.</div>
+              <div class="alert alert-warning py-2 small">Write this one-time challenge code on paper and include it in the proof photo: <strong id="field-challenge-code">----</strong></div>
               <label class="form-label small fw-bold">Proof Photo</label>
-              <input type="file" id="field-evidence-image-file" class="form-control form-control-sm mb-3" accept="image/*" />
+              <input type="file" id="field-evidence-image-file" class="form-control form-control-sm mb-3" accept="image/*" capture="environment" />
               <label class="form-label small fw-bold">Captured GPS Location</label>
               <div class="input-group input-group-sm">
                 <input type="text" id="submission-location" class="form-control" placeholder="Click Capture Location" readonly />
@@ -249,14 +258,14 @@
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="../js/supabase-config.js"></script>
-  <script src="../js/supabase-client.js"></script>
+  <script src="../js/supabase-client.js?v=auth-refresh-20261127"></script>
   <script src="../js/data.js"></script>
-  <script src="../js/state.js"></script>
+  <script src="../js/state.js?v=auth-realtime-20261127"></script>
   <script src="../js/ai-engine.js"></script>
   <script src="../js/quiz.js"></script>
   <script src="../js/games.js?v=5"></script>
   <script src="../js/chatbot.js"></script>
-  <script src="../js/app.js?v=activity-details-2"></script>
+  <script src="../js/app.js?v=auth-refresh-20261127-r3"></script>
   <script>
     document.addEventListener("DOMContentLoaded", () => {
       let authReady = false;
@@ -277,8 +286,8 @@
           if (profileDropdown) profileDropdown.classList.remove("d-none");
           const nameEl = document.getElementById("nav-student-name");
           if (nameEl) nameEl.textContent = s.currentUser.name;
-          window.appController.renderStudentDashboard(s);
-          window.appController.loadStudentActivities(s.currentUser);
+          // app.js owns dashboard rendering; this guard only controls access
+          // visibility so tab changes do not render the page twice.
         }
       }
 
@@ -289,6 +298,7 @@
           .then(result => {
             authReady = true;
             applyAuthGuard(window.appState.state);
+            if (result) window.appState.startRemoteAuthMonitoring("student");
             return result;
           })
           .catch(error => {

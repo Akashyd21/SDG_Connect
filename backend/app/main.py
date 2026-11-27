@@ -1,6 +1,7 @@
 from functools import lru_cache
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -8,10 +9,11 @@ from slowapi.util import get_remote_address
 
 from .config import Settings, get_settings
 from .repository import ActivityRepository
+from .alignment import evaluate_alignment
 from .schemas import (
     ActivityEditRequest, ApprovalRequest, AssignmentResponse, AuthLoginRequest, AuthResponse,
     AuthSignupRequest, ChatRequest, ChatResponse, FeedbackRequest,
-    RecommendationResponse, StudentProfile,
+    RecommendationResponse, StudentProfile, SubmissionAlignmentRequest, SubmissionReviewRequest,
 )
 from .llm import LLMActivityGenerator
 from .services import ActiveAssignmentError, AssignmentAgent, Recommender
@@ -37,6 +39,7 @@ app.add_middleware(
 )
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+bearer = HTTPBearer(auto_error=False)
 
 
 @lru_cache
@@ -66,6 +69,41 @@ def get_auth_client() -> Client:
     if not settings.supabase_url or not settings.supabase_publishable_key:
         raise RuntimeError("SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY are required")
     return create_client(settings.supabase_url, settings.supabase_publishable_key)
+
+
+def current_profile(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+) -> dict[str, object]:
+    """Verify the Supabase access token before touching private platform data."""
+    if not credentials:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    try:
+        # Validate the bearer token with the server-side Supabase client. The
+        # publishable client is also used by signup/login, but its cached auth
+        # state can race with concurrent dashboard requests.
+        auth_user = get_repository().client.auth.get_user(credentials.credentials)
+        user = getattr(auth_user, "user", None)
+        user_id = getattr(user, "id", None)
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Invalid or expired session")
+        # get_user validates the bearer token, but the publishable-key client
+        # does not automatically attach that token to this separate table
+        # request. Use the server-side repository only for the profile lookup
+        # after validation, avoiding a false 401 caused by RLS.
+        result = get_repository().client.table("profiles").select("*").eq("id", user_id).single().execute()
+        if not result.data:
+            raise HTTPException(status_code=403, detail="Profile is not available")
+        return result.data
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid or expired session") from exc
+
+
+def faculty_profile(profile: dict[str, object] = Depends(current_profile)) -> dict[str, object]:
+    if profile.get("role") != "faculty":
+        raise HTTPException(status_code=403, detail="Faculty access required")
+    return profile
 
 
 def _auth_response(auth_data, role: str) -> AuthResponse:
@@ -155,8 +193,11 @@ def health_config() -> dict[str, object]:
 def recommendations(
     request: Request,
     profile: StudentProfile,
+    user: dict[str, object] = Depends(current_profile),
     recommender: Recommender = Depends(get_recommender),
 ) -> RecommendationResponse:
+    if str(profile.student_id) != str(user["id"]):
+        raise HTTPException(status_code=403, detail="You can only request recommendations for your own account")
     try:
         return recommender.recommend(profile)
     except RuntimeError as exc:
@@ -168,8 +209,11 @@ def recommendations(
 def assign_activity(
     request: Request,
     profile: StudentProfile,
+    user: dict[str, object] = Depends(current_profile),
     agent: AssignmentAgent = Depends(get_assignment_agent),
 ) -> AssignmentResponse:
+    if str(profile.student_id) != str(user["id"]):
+        raise HTTPException(status_code=403, detail="You can only request tasks for your own account")
     try:
         return agent.assign(profile)
     except ActiveAssignmentError as exc:
@@ -183,6 +227,7 @@ def assign_activity(
 def chat(
     request: Request,
     payload: ChatRequest,
+    user: dict[str, object] = Depends(current_profile),
     llm: LLMActivityGenerator = Depends(get_llm),
 ) -> ChatResponse:
     try:
@@ -196,8 +241,11 @@ def chat(
 def feedback(
     request: Request,
     payload: FeedbackRequest,
+    user: dict[str, object] = Depends(current_profile),
     repository: ActivityRepository = Depends(get_repository),
 ) -> None:
+    if str(payload.student_id) != str(user["id"]):
+        raise HTTPException(status_code=403, detail="You can only submit feedback for your own account")
     repository.add_feedback(payload.model_dump())
 
 
@@ -205,9 +253,11 @@ def feedback(
 def approve_activity(
     activity_id: str,
     payload: ApprovalRequest,
+    faculty: dict[str, object] = Depends(faculty_profile),
     repository: ActivityRepository = Depends(get_repository),
 ) -> None:
-    # Protect this route with Supabase Auth/JWT middleware before production use.
+    if not payload.reviewer_note or len(payload.reviewer_note.strip()) < 10:
+        raise HTTPException(status_code=422, detail="Faculty review note is required before approval")
     repository.approve_activity(activity_id, payload.approved, payload.reviewer_note)
 
 
@@ -215,6 +265,7 @@ def approve_activity(
 def edit_activity(
     activity_id: str,
     payload: ActivityEditRequest,
+    faculty: dict[str, object] = Depends(faculty_profile),
     repository: ActivityRepository = Depends(get_repository),
 ) -> dict[str, object]:
     """Update the activity brief before or during faculty review."""
@@ -226,6 +277,7 @@ def edit_activity(
 
 @app.get("/admin/activities/pending")
 def pending_activities(
+    faculty: dict[str, object] = Depends(faculty_profile),
     repository: ActivityRepository = Depends(get_repository),
 ) -> list[dict[str, object]]:
     """Return AI-generated activities waiting for faculty review.
@@ -239,14 +291,80 @@ def pending_activities(
 @app.get("/activities/student/{student_id}")
 def student_activities(
     student_id: str,
+    user: dict[str, object] = Depends(current_profile),
     repository: ActivityRepository = Depends(get_repository),
 ) -> list[dict[str, object]]:
+    if user.get("role") != "faculty" and str(student_id) != str(user["id"]):
+        raise HTTPException(status_code=403, detail="You can only view your own activities")
     return repository.list_student_activities(student_id)
+
+
+@app.get("/admin/submissions/pending")
+def pending_submissions(
+    faculty: dict[str, object] = Depends(faculty_profile),
+    repository: ActivityRepository = Depends(get_repository),
+) -> list[dict[str, object]]:
+    """Return evidence bundles for the faculty review dashboard."""
+    return repository.list_pending_submissions()
+
+
+@app.post("/submissions/alignment")
+def submission_alignment(
+    payload: SubmissionAlignmentRequest,
+    user: dict[str, object] = Depends(current_profile),
+    repository: ActivityRepository = Depends(get_repository),
+) -> dict[str, object]:
+    activity = repository.get_activity(payload.activity_id)
+    if not activity:
+        raise HTTPException(status_code=404, detail="Assigned activity was not found")
+    return evaluate_alignment(activity, payload.model_dump())
+
+
+@app.get("/submissions/student/{student_id}")
+def student_submissions(
+    student_id: str,
+    user: dict[str, object] = Depends(current_profile),
+    repository: ActivityRepository = Depends(get_repository),
+) -> list[dict[str, object]]:
+    if user.get("role") != "faculty" and str(student_id) != str(user["id"]):
+        raise HTTPException(status_code=403, detail="You can only view your own submissions")
+    return repository.list_student_submissions(student_id)
+
+
+@app.patch("/admin/submissions/{submission_id}/review")
+def review_submission(
+    submission_id: str,
+    payload: SubmissionReviewRequest,
+    faculty: dict[str, object] = Depends(faculty_profile),
+    repository: ActivityRepository = Depends(get_repository),
+) -> dict[str, object]:
+    """Persist a faculty decision with the service-role repository client."""
+    try:
+        return repository.review_submission(
+            submission_id,
+            payload.decision,
+            payload.faculty_feedback,
+            payload.points_awarded,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
 
 
 @app.get("/admin/students")
 def students_by_department(
     department: str,
+    faculty: dict[str, object] = Depends(faculty_profile),
     repository: ActivityRepository = Depends(get_repository),
 ) -> list[dict[str, object]]:
+    if str(faculty.get("department", "")).strip().lower() != str(department).strip().lower():
+        raise HTTPException(status_code=403, detail="You can only view your department")
     return repository.list_students_by_department(department)
+
+
+@app.get("/leaderboard")
+def leaderboard(
+    _user: dict[str, object] = Depends(current_profile),
+    repository: ActivityRepository = Depends(get_repository),
+) -> list[dict[str, object]]:
+    """Return the authoritative student ranking from Supabase."""
+    return repository.list_leaderboard()

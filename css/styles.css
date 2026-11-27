@@ -187,8 +187,9 @@ body.sdg-dialog-open { overflow: hidden; }
   display: grid;
   place-items: center;
   padding: 20px;
-  background: rgba(15, 23, 42, 0.42);
-  backdrop-filter: blur(8px);
+  align-items: start;
+  background: transparent;
+  backdrop-filter: none;
   opacity: 0;
   visibility: hidden;
   transition: opacity .2s ease, visibility .2s ease;
@@ -198,17 +199,17 @@ body.sdg-dialog-open { overflow: hidden; }
 #sdg-notification-root.is-visible .sdg-dialog-backdrop { opacity: 1; visibility: visible; }
 .sdg-notification-dialog {
   position: relative;
-  width: min(100%, 440px);
-  padding: 30px 28px 24px;
+  width: min(100%, 680px);
+  padding: 14px 18px;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   align-items: center;
-  text-align: center;
-  gap: 14px;
+  text-align: left;
+  gap: 12px;
   background: var(--bg-surface);
   color: var(--text-main);
   border: 1px solid var(--border-card);
-  border-radius: 22px;
+  border-radius: 14px;
   box-shadow: 0 24px 70px rgba(15, 23, 42, .22);
   transform: translateY(12px) scale(.98);
   transition: transform .22s ease;
@@ -227,22 +228,40 @@ body.sdg-dialog-open { overflow: hidden; }
 }
 .sdg-dialog-close:hover { background: var(--bg-main); color: var(--text-main); }
 .sdg-dialog-icon {
-  width: 58px;
-  height: 58px;
+  width: 38px;
+  height: 38px;
   display: grid;
   place-items: center;
-  border-radius: 18px;
-  font-size: 1.55rem;
+  border-radius: 12px;
+  font-size: 1.1rem;
 }
 .sdg-dialog-icon.is-success { color: #047857; background: var(--success-soft); }
 .sdg-dialog-icon.is-error { color: #dc2626; background: var(--danger-soft); }
 .sdg-dialog-icon.is-warning { color: #b45309; background: var(--warning-soft); }
 .sdg-dialog-icon.is-info { color: #0369a1; background: var(--info-soft); }
-.sdg-dialog-copy { max-width: 360px; }
+.sdg-dialog-copy { flex: 1; min-width: 0; }
 .sdg-dialog-kicker { color: var(--brand-primary); font-size: .68rem; font-weight: 800; letter-spacing: .14em; }
 .sdg-dialog-copy h3 { margin: 5px 0 8px; font-size: 1.15rem; font-weight: 800; }
 .sdg-dialog-message { margin: 0; color: var(--text-muted); font-size: .9rem; line-height: 1.65; }
-.sdg-dialog-action { min-width: 124px; border-radius: 10px; font-weight: 700; }
+.sdg-dialog-action { min-width: 92px; border-radius: 10px; font-weight: 700; }
+.auth-switch-row { padding: 12px; border: 1px solid var(--border-card); border-radius: 12px; background: var(--bg-main); }
+.auth-link-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 8px;
+  padding: 8px 16px;
+  border: 1px solid var(--brand-primary);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  color: var(--brand-primary);
+  font-weight: 700;
+  transition: background .2s ease, color .2s ease, transform .2s ease;
+}
+.auth-link-button:hover { background: var(--brand-primary); color: #fff; transform: translateY(-1px); }
+.faculty-auth-page .auth-link-button { border-color: #0284c7; color: #0284c7; }
+.faculty-auth-page .auth-link-button:hover { background: #0284c7; color: #fff; }
+@media (max-width: 480px) { .auth-link-button { margin: 8px 0 0; width: 100%; } }
 @media (max-width: 480px) { .sdg-notification-dialog { padding: 26px 20px 20px; } }
 
 /* Soft Badges */

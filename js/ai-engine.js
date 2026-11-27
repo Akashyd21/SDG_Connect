@@ -91,7 +91,7 @@ class SdgAiEngine {
       skill_level: student.skillLevel || "intermediate",
       available_hours: Number(student.availableHours || 5)
     };
-    const response = await fetch(`${config.apiBaseUrl}/agent/assign`, {
+    const response = await window.sdgApiFetch(`${config.apiBaseUrl}/agent/assign`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
@@ -118,7 +118,11 @@ class SdgAiEngine {
         deadline: activity.deadline || result.deadline || new Date(Date.now() + 14 * 86400000).toISOString().split("T")[0],
         status: "Active",
         difficulty: activity.difficulty || payload.skill_level,
-        taskType: activity.submission_type === "coding" || technical ? "technical_dl_project" : "field_activity",
+        taskType: activity.submission_type === "coding"
+          ? "technical_dl_project"
+          : activity.submission_type === "media"
+            ? "media_activity"
+            : (technical ? "technical_dl_project" : "field_activity"),
         isAiGenerated: activity.source === "ai_generated",
         approvalPending: result.status === "approval_pending" || activity.approval_status === "pending",
         matchedSkills: payload.skills.slice(0, 3),
@@ -199,18 +203,28 @@ class SdgAiEngine {
       const commitsResponse = await fetch(`${apiBase}/commits?per_page=1`, { headers });
       const commits = commitsResponse.ok ? await commitsResponse.json() : [];
       const hasCommit = Array.isArray(commits) && commits.length > 0;
+      const latestCommitSha = hasCommit ? commits[0].sha : null;
+      const runsResponse = await fetch(`${apiBase}/actions/runs?per_page=10`, { headers });
+      const runsPayload = runsResponse.ok ? await runsResponse.json() : { workflow_runs: [] };
+      const workflowRuns = Array.isArray(runsPayload.workflow_runs) ? runsPayload.workflow_runs : [];
+      const latestRun = latestCommitSha
+        ? workflowRuns.find(run => run.head_sha === latestCommitSha) || workflowRuns[0] || null
+        : workflowRuns[0] || null;
+      const hasPassingWorkflow = Boolean(latestRun && latestRun.status === "completed" && latestRun.conclusion === "success");
       const checks = {
         validUrl: true,
         repositoryAccessible: true,
         hasReadme,
         hasSourceFile,
         hasCommit,
+        hasWorkflowRun: Boolean(latestRun),
+        workflowPassed: hasPassingWorkflow,
         isFork: Boolean(repo.fork)
       };
-      const passed = [hasReadme, hasSourceFile, hasCommit].filter(Boolean).length;
+      const passed = [hasReadme, hasSourceFile, hasCommit, hasPassingWorkflow].filter(Boolean).length;
       return {
         status: "needs_review",
-        aiConfidence: 70 + passed * 8,
+        aiConfidence: 60 + passed * 8,
         checks,
         repository: {
           fullName: repo.full_name,
@@ -218,7 +232,15 @@ class SdgAiEngine {
           updatedAt: repo.updated_at,
           htmlUrl: repo.html_url
         },
-        aiExplanation: `Repository found. Basic checks passed: ${passed}/3. Faculty review is required to confirm code quality and originality.`,
+        workflow: latestRun ? {
+          name: latestRun.name,
+          status: latestRun.status,
+          conclusion: latestRun.conclusion,
+          commitSha: latestRun.head_sha,
+          htmlUrl: latestRun.html_url,
+          updatedAt: latestRun.updated_at
+        } : null,
+        aiExplanation: `Repository found. Automated checks passed: ${passed}/4. Faculty review is required to confirm code quality, originality, and real-world behavior.`,
         metadataIntegrity: `GitHub repository ${repo.full_name} was checked for accessibility, README, source files, and commits.`
       };
     } catch (error) {
@@ -232,7 +254,7 @@ class SdgAiEngine {
     }
   }
 
-  async verifyFieldEvidence(file, coordinates) {
+  async verifyFieldEvidence(file, coordinates, challenge = "") {
     const latitude = Number(coordinates?.latitude);
     const longitude = Number(coordinates?.longitude);
     const validCoordinates = Number.isFinite(latitude) && Number.isFinite(longitude)
@@ -283,7 +305,8 @@ class SdgAiEngine {
       fileSizeAllowed: true,
       gpsProvided: true,
       withinCampus,
-      duplicateImage: duplicate
+      duplicateImage: duplicate,
+      challengeIssued: Boolean(challenge)
     };
     const rejected = !withinCampus || duplicate;
     return {
@@ -292,11 +315,54 @@ class SdgAiEngine {
       checks,
       fileHash,
       coordinates: { latitude, longitude },
+      captureChallenge: challenge || null,
       distanceKm: Number(distanceKm.toFixed(3)),
       aiExplanation: rejected
         ? (duplicate ? "This image matches a previous submission." : "The captured location is outside the permitted campus area.")
         : "The proof image and campus location passed the basic automated checks. Faculty review is required.",
       metadataIntegrity: `GPS distance from the campus reference point: ${distanceKm.toFixed(3)} km.`
+    };
+  }
+
+  async verifyMediaEvidence(videoFile, sourceFile, summary = "") {
+    if (!videoFile || !videoFile.type.startsWith("video/")) {
+      return {
+        status: "rejected",
+        aiConfidence: 100,
+        checks: { videoProvided: false },
+        aiExplanation: "Upload the final exported video.",
+        metadataIntegrity: "Media validation failed."
+      };
+    }
+    if (!sourceFile) {
+      return {
+        status: "needs_review",
+        aiConfidence: 70,
+        checks: { videoProvided: true, sourceProjectProvided: false },
+        aiExplanation: "The final video was received, but the editable project/source file is missing.",
+        metadataIntegrity: "Faculty should request the source project before approval."
+      };
+    }
+    let digest = null;
+    try {
+      const buffer = await videoFile.arrayBuffer();
+      const hash = await crypto.subtle.digest("SHA-256", buffer);
+      digest = Array.from(new Uint8Array(hash)).map(value => value.toString(16).padStart(2, "0")).join("");
+    } catch {
+      // Hashing is an additional signal and should not prevent faculty review.
+    }
+    return {
+      status: "needs_review",
+      aiConfidence: 75,
+      checks: {
+        videoProvided: true,
+        sourceProjectProvided: true,
+        summaryProvided: Boolean(summary.trim()),
+        fileSizeAllowed: videoFile.size <= 500 * 1024 * 1024
+      },
+      fileHash: digest,
+      aiExplanation: "Final video and source project received. Faculty must review editing decisions and SDG alignment.",
+      metadataIntegrity: "The original browser-uploaded asset was hashed before submission."
     };
   }
 
