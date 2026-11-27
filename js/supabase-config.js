@@ -1,8 +1,8 @@
 // Browser-safe Supabase configuration.
 // Use the publishable/anon key here, never the service-role key.
 window.SDG_SUPABASE_CONFIG = {
-  url: "https://wykhqezorpuiywtsjzrn.supabase.co",
-  publishableKey: "sb_publishable_d6lBAMJAzDr9z99tGr_vkA_dkHmqz6F",
+  url: "https://odsfhwugxrndlzsdakae.supabase.co",
+  publishableKey: "sb_publishable_V3fBs07E26fSIFD91NVKfA_IULjvTVF",
   // Set window.SDG_API_BASE_URL before this file in production, or replace
   // this value with the Railway API URL. Relative /api works with a Vercel
   // reverse proxy and keeps local development unchanged.
