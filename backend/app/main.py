@@ -22,7 +22,7 @@ from supabase import Client, create_client
 limiter = Limiter(key_func=get_remote_address)
 app = FastAPI(title="SDG Campus Recommendation API", version="1.0.0")
 configured_origins = [
-    origin.strip()
+    origin.strip().rstrip("/")
     for origin in get_settings().frontend_origin.split(",")
     if origin.strip()
 ]
